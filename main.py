@@ -4,8 +4,10 @@ import asyncio
 import base64
 import contextlib
 import hashlib
+#import logging
+import logging.handlers
 #import json
-import multiprocessing
+#import multiprocessing
 import os
 #import socket
 import struct
@@ -17,7 +19,47 @@ from multiprocessing.connection import Connection
 from time import monotonic
 from typing import Any
 
-#import websockets  # only for the exception type used below
+import logging
+import logging.handlers
+import multiprocessing
+import json
+from queue import Empty
+
+def listener_process(queue):
+    root = logging.getLogger()
+    handler = logging.StreamHandler()
+
+    # Or RotatingFileHandler for disk
+    # handler = logging.handlers.RotatingFileHandler('game.log', maxBytes=10*1024*1024, backupCount=5)
+
+    class JsonFormatter(logging.Formatter):
+        def format(self, record: logging.LogRecord):  # type: ignore[shadowing-names]
+            return json.dumps({
+                "ts": self.formatTime(record),
+                "level": record.levelname,
+                "logger": record.name,
+                "process": record.processName,
+                "msg": record.getMessage(),
+            })
+
+    handler.setFormatter(JsonFormatter())
+    root.addHandler(handler)
+    root.setLevel(logging.INFO)
+
+    try:
+        while True:
+            try:
+                record = queue.get(timeout=0.5)
+            except Empty:
+                continue
+            if record is None:
+                break
+            root.handle(record)
+    except KeyboardInterrupt:
+        pass
+    finally:
+        handler.flush()
+        handler.close()
 
 # Note that all numbers represented in bytes are big-endian even if the comment doesn't mention it.
 
@@ -242,7 +284,7 @@ async def dispatcher_loop(dispatcher_conns: dict[int, Connection],
                 cmd_id = line[8]
                 body = line[9:].strip()
                 if cid not in _cid_to_worker:
-                    print(f"[D] logic -> unknown cid {cid}")
+                    logging.warning(f"[D] logic -> unknown cid {cid}")
                     continue
                 if cmd_id == GAMELOGIC_MSG_TO_CLIENT:
                     _payload = base64.b64decode(body)
@@ -316,7 +358,7 @@ async def dispatcher_loop(dispatcher_conns: dict[int, Connection],
             holder = _payload[9]
             if _cid_to_worker.get(cid) != holder:
                 # ownership moved under us; acceptor will time out or retry.
-                print(f"[D] CLAIMCID stale: {cid} not on worker {holder}")
+                logging.warning(f"[D] CLAIMCID stale: {cid} not on worker {holder}")
                 conn.send_bytes(_u8(DISPATCHER_RESPONSE_ABORT))
                 return
             pending_transfer[cid] = wid
@@ -328,7 +370,7 @@ async def dispatcher_loop(dispatcher_conns: dict[int, Connection],
             cid = int.from_bytes(_payload[1:9], "big")
             acceptor = pending_transfer.pop(cid, None)
             if acceptor is None:
-                print(f"[D] HANDOFF_DONE with no pending transfer for {cid}")
+                logging.warning(f"[D] HANDOFF_DONE with no pending transfer for {cid}")
                 return
             _cid_to_worker[cid] = acceptor
             dispatcher_conns[acceptor].send_bytes(
@@ -343,10 +385,10 @@ async def dispatcher_loop(dispatcher_conns: dict[int, Connection],
                 # game logic is on a dedicated core so this is not hot.
                 asyncio.create_task(_safe_drain(game_logic_writer))
             else:
-                print("[D] TOLOGIC but no logic writer")
+                logging.warning("[D] TOLOGIC but no logic writer")
 
         else:
-            print(f"[D] unknown worker cmd {cmd_id:#x}")
+            logging.warning(f"[D] unknown worker cmd {cmd_id:#x}")
 
     try:
         while True:
@@ -517,17 +559,17 @@ async def handle_client(reader: asyncio.StreamReader,
                         _u8(DISPATCHER_CMD_CLAIMCID) + _u64(requested_cid) + _u8(holder_id),
                         timeout=10.0)
                     if claim_reply[0] != DISPATCHER_RESPONSE_TRANSFER_DONE:
-                        print(f"[W{ctx.worker_id}] transfer aborted for {requested_cid}")
+                        logging.info(f"[W{ctx.worker_id}] transfer aborted for {requested_cid}")
                         return
                     blob = await HandoffTransport.recv_state(requested_cid)
                     if blob is None:
-                        print(f"[W{ctx.worker_id}] handoff file missing for {requested_cid}")
+                        logging.warning(f"[W{ctx.worker_id}] handoff file missing for {requested_cid}")
                         return
                     session_state_from_handoff = blob
                     cid = requested_cid
                     status = "RESUME"
                 else:
-                    print(f"[W{ctx.worker_id}] dispatcher ABORT for {requested_cid}")
+                    logging.info(f"[W{ctx.worker_id}] dispatcher ABORT for {requested_cid}")
                     return
             else:
                 cid = ctx.alloc_cid()
@@ -558,7 +600,7 @@ async def handle_client(reader: asyncio.StreamReader,
                 f"CID|{cid}|{status}".encode("utf-8")))
             await writer.drain()
 
-            print(f"[W{ctx.worker_id}] conn {status} cid={cid}")
+            logging.info(f"[W{ctx.worker_id}] conn {status} cid={cid}")
 
             while True:
                 frame = await read_ws_frame(reader)
@@ -574,10 +616,10 @@ async def handle_client(reader: asyncio.StreamReader,
                     _u8(DISPATCHER_CMD_TOLOGIC) + _u64(cid) +
                     _u32(len(body)) + body)
         except DispatcherTimeout as e:
-            print(f"[W{ctx.worker_id}] handshake aborted: {e}")
+            logging.info(f"[W{ctx.worker_id}] handshake aborted: {e}")
             return
         except (asyncio.IncompleteReadError, ConnectionResetError) as e:
-            print(f"[W{ctx.worker_id}] client vanished during handshake: {e!r}")
+            logging.info(f"[W{ctx.worker_id}] client vanished during handshake: {e!r}")
             return
     finally:
         if cid is not None:
@@ -634,27 +676,31 @@ async def handle_worker_conn(ctx: WorkerContext) -> None:
                 ctx.deliver_reply(cid, data)
 
             else:
-                print(f"[W{ctx.worker_id}] unknown dispatcher cmd {cmd_id:#x}")
+                logging.warning(f"[W{ctx.worker_id}] unknown dispatcher cmd {cmd_id:#x}")
 
     except (EOFError, ConnectionResetError, OSError):
         raise
 
 async def worker_loop(worker_id: int, host: str, port: int,
-                      conn: Connection) -> None:
+                      conn: Connection, log_queue: multiprocessing.Queue) -> None:
     ctx = WorkerContext(worker_id, conn)
     server = await asyncio.start_server(
         lambda r, w: handle_client(r, w, ctx),
         host=host, port=port, reuse_port=True,
     )
     pipe = asyncio.create_task(handle_worker_conn(ctx))
-    print(f"[W{worker_id}] listening on {port}")
+
+    root = logging.getLogger()
+    root.addHandler(logging.handlers.QueueHandler(log_queue))
+    root.setLevel(logging.INFO)
+    logging.info(f"[W{worker_id}] listening on {port}")
     async with server:
         await asyncio.gather(server.serve_forever(), pipe)
 
 def start_worker_process(worker_id: int, host: str, port: int,
-                         conn: Connection) -> None:
+                         conn: Connection, log_queue: multiprocessing.Queue) -> None:
     try:
-        asyncio.run(worker_loop(worker_id, host, port, conn))
+        asyncio.run(worker_loop(worker_id, host, port, conn, log_queue))
     except (KeyboardInterrupt, ConnectionResetError):
         pass
 
@@ -662,6 +708,9 @@ def start_worker_process(worker_id: int, host: str, port: int,
 # Entry point
 # ---------------------------------------------------------------------------
 if __name__ == "__main__":
+    main_log_queue = multiprocessing.Queue(-1)
+    log_proc = multiprocessing.Process(target=listener_process, args=(main_log_queue,))
+    log_proc.start()
     num_workers = max(1, (os.cpu_count() or 4) - 2)
     if num_workers > 255:
         raise SystemExit("worker index must fit in 8 bits")
@@ -688,7 +737,7 @@ if __name__ == "__main__":
         for i in range(1, num_workers + 1):
             p = multiprocessing.Process(
                 target=start_worker_process,
-                args=(i, "0.0.0.0", PUBLIC_PORT, worker_ends[i]))
+                args=(i, "0.0.0.0", PUBLIC_PORT, worker_ends[i], main_log_queue))
             p.start(); procs.append(p)
 
         for p in procs:
