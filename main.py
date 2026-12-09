@@ -31,7 +31,6 @@ SLOT_FORMAT = "<d24sH222s"
 SLOT_SIZE = struct.calcsize(SLOT_FORMAT)
 HEADER_SIZE = 4
 TOTAL_SHM_SIZE = HEADER_SIZE + (RING_SLOTS * SLOT_SIZE)
-UDS_PATH = "/tmp/game_engine_ipc.sock"
 
 # dispatcher -> worker
 DISPATCHER_RESPONSE_ABORT          = 0x10
@@ -56,9 +55,9 @@ class DispatcherTimeout(Exception):
 # ---------------------------------------------------------------------------
 # Handoff storage (session-state blob only — never socket, never buffers)
 # ---------------------------------------------------------------------------
-def _pick_handoff_dir() -> str:
+def _pick_temp_dir() -> str:
     for base in ("/var/run", "/tmp"):
-        candidate = os.path.join(base, "game_engine_handoff")
+        candidate = os.path.join(base, "game_engine")
         try:
             os.makedirs(candidate, exist_ok=True)
             test = os.path.join(candidate, ".wtest")
@@ -68,9 +67,10 @@ def _pick_handoff_dir() -> str:
             return candidate
         except OSError:
             continue
-    raise RuntimeError("No writable handoff directory")
+    raise RuntimeError("No writable temp directory")
 
-HANDOFF_DIR = _pick_handoff_dir()
+HANDOFF_DIR = _pick_temp_dir()
+UDS_PATH = _pick_temp_dir() + "/game_engine_ipc.sock"
 HANDOFF_MAGIC = b"HOF1"
 HANDOFF_VERSION = 0
 
