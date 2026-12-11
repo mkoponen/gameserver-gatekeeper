@@ -288,8 +288,6 @@ async def handle_client(reader: asyncio.StreamReader,
                 if opcode not in (1, 2):
                     continue
 
-                #logging.info(f"[W{ctx.worker_id}] msg {body}")
-
                 # traffic layer is protocol-agnostic: forward cid + bytes
                 ctx.conn.send_bytes(
                     utils.u8(constants.DISPATCHER_CMD_TOLOGIC) + utils.u64(cid) +
