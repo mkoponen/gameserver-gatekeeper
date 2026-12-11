@@ -1,0 +1,409 @@
+import utils
+import constants
+import struct
+import tempfile
+from os import fdopen, fsync, rename, path, unlink, urandom
+import contextlib
+from time import monotonic
+import asyncio
+import logging
+import logging.handlers
+# noinspection protected-member
+from multiprocessing.connection import Connection
+import base64
+import hashlib
+from datetime import datetime
+import multiprocessing
+
+from dispatcher import DispatcherTimeout
+import config
+
+_HANDOFF_DIR = utils.pick_temp_dir()
+
+# For future, if mid-stream handoff is needed later
+class HandoffSnapshot:
+    __slots__ = ("state", "fd", "reader_buffer", "outbox")
+    def __init__(self, state: bytes,
+                 fd: int | None = None,
+                 reader_buffer: bytes = b"",
+                 outbox: list[bytes] | None = None):
+        self.state = state
+        self.fd = fd
+        self.reader_buffer = reader_buffer
+        self.outbox = outbox or []
+
+class HandoffTransport:
+    """Contract: transfers happen at a frame boundary. The sender must not
+    transfer mid-frame. v1 trivially satisfies this because the new
+    connection starts at byte zero."""
+    @staticmethod
+    async def send_state(cid: int, state: bytes) -> None:
+        write_handoff(cid, _HANDOFF_DIR, state)
+
+    @staticmethod
+    async def recv_state(cid: int, timeout: float = 2.0) -> bytes | None:
+        return await read_handoff(cid, _HANDOFF_DIR, timeout)
+
+    @staticmethod
+    async def send_live_connection(cid: int, snap: HandoffSnapshot) -> None:
+        raise NotImplementedError("mid-stream transfer not built in v1")
+
+    @staticmethod
+    async def recv_live_connection(cid: int, timeout: float = 2.0) -> HandoffSnapshot | None:
+        raise NotImplementedError("mid-stream transfer not built in v1")
+
+def encode_handoff(state: bytes) -> bytes:
+    # v0: magic + version + raw state. Future versions append sections
+    # before the payload; version gates the decoder.
+    return constants.HANDOFF_MAGIC + struct.pack("!I", constants.HANDOFF_VERSION) + state
+
+def decode_handoff(blob: bytes) -> bytes:
+    if blob[:4] != constants.HANDOFF_MAGIC:
+        raise ValueError("bad handoff magic")
+    (version,) = struct.unpack("!I", blob[4:8])
+    if version != 0:
+        raise ValueError(f"unsupported handoff version {version}")
+    return blob[8:]
+
+def write_handoff(cid: int, dir_par: str, state: bytes) -> None:
+    fd, tmp = tempfile.mkstemp(dir=dir_par, prefix=f"{cid:016x}.tmp.")
+    try:
+        with fdopen(fd, "wb") as f:
+            f.write(encode_handoff(state))
+            f.flush()
+            fsync(f.fileno())
+        rename(tmp, path.join(dir_par, f"{cid:016x}.ready"))
+    except BaseException:
+        with contextlib.suppress(FileNotFoundError):
+            unlink(tmp)
+        raise
+
+async def read_handoff(cid: int, dir_par: str, timeout: float = 2.0) -> bytes | None:
+    handoff_path = path.join(dir_par, f"{cid:016x}.ready")
+    deadline = monotonic() + timeout
+    while True:
+        try:
+            with open(handoff_path, "rb") as f:
+                blob = f.read()
+            with contextlib.suppress(FileNotFoundError):
+                unlink(dir_par)
+            return decode_handoff(blob)
+        except FileNotFoundError:
+            if monotonic() >= deadline:
+                return None
+            await asyncio.sleep(0.005)
+
+
+# ---------------------------------------------------------------------------
+# Worker
+# ---------------------------------------------------------------------------
+class WorkerContext:
+    def __init__(self, worker_id: int, conn: Connection):
+        self.worker_id = worker_id
+        self.conn = conn
+        self.client_writers: dict[int, asyncio.StreamWriter] = {}
+        self.client_readers: dict[int, asyncio.StreamReader] = {}
+        self.client_tasks: dict[int, asyncio.Task] = {}
+        # per-cid future for the single in-flight dispatcher reply that
+        # belongs to this cid's handshake. Replaces the old global
+        # `waiting_reply`. Keyed by cid; the handshake for a given cid is
+        # strictly sequential so one slot is enough.
+        self.pending_reply: dict[int, asyncio.Future] = {}
+        # incoming spontaneous logic messages that arrive for a cid whose
+        # handshake has not completed yet; delivered once the writer is set.
+        self.deferred_logic: dict[int, list[bytes]] = {}
+        self.retired_cids: dict[int, int] = {}
+
+    def alloc_cid(self) -> int:
+        worker_byte = self.worker_id & 0xFF
+        while True:
+            cid = (int.from_bytes(urandom(7), "big") << 8) | worker_byte
+            if cid not in self.client_writers and cid not in self.retired_cids:
+                return cid
+
+    async def ask(self, cid: int, payload: bytes, timeout: float = 5.0) -> bytes:
+        """Send one command to the dispatcher and await its reply, keyed by cid."""
+        if cid in self.pending_reply:
+            raise RuntimeError(f"concurrent handshake for cid {cid}")
+        fut = asyncio.get_running_loop().create_future()
+        self.pending_reply[cid] = fut
+        try:
+            self.conn.send_bytes(payload)
+            return await asyncio.wait_for(fut, timeout)
+        except asyncio.TimeoutError:
+            raise DispatcherTimeout(f"no reply for cid {cid} within {timeout}s") from None
+        finally:
+            self.pending_reply.pop(cid, None)
+
+    def deliver_reply(self, cid: int, payload: bytes) -> None:
+        fut = self.pending_reply.get(cid)
+        if fut is not None and not fut.done():
+            fut.set_result(payload)
+
+    def install_writer(self, cid: int, writer: asyncio.StreamWriter) -> None:
+        self.client_writers[cid] = writer
+        for payload in self.deferred_logic.pop(cid, []):
+            writer.write(build_ws_frame_from_bytes(payload))
+
+    def drop_cid(self, cid: int) -> asyncio.StreamWriter | None:
+        writer = self.client_writers.pop(cid, None)
+        self.client_readers.pop(cid, None)
+        self.deferred_logic.pop(cid, None)
+        return writer
+
+def build_ws_frame_from_bytes(payload: bytes) -> bytes:  # defined once; kept here for readability
+    n = len(payload)
+    header = bytearray([0x81])
+    if n < 126:
+        header.append(n)
+    elif n < 65536:
+        header.append(126); header.extend(n.to_bytes(2, "big"))
+    else:
+        header.append(127); header.extend(n.to_bytes(8, "big"))
+    return bytes(header) + payload
+
+async def read_ws_frame(reader: asyncio.StreamReader) -> tuple[int, bytes] | None:
+    """Return (opcode, payload) or None on clean close."""
+    header = await reader.readexactly(2)
+    opcode = header[0] & 0x0F
+    masked = (header[1] & 0x80) != 0
+    n = header[1] & 0x7F
+    if n == 126:
+        n = int.from_bytes(await reader.readexactly(2), "big")
+    elif n == 127:
+        n = int.from_bytes(await reader.readexactly(8), "big")
+    mask = await reader.readexactly(4) if masked else b"\x00\x00\x00\x00"
+    body = await reader.readexactly(n)
+    if masked:
+        body = bytes(b ^ mask[j % 4] for j, b in enumerate(body))
+    return opcode, body
+
+async def handle_client(reader: asyncio.StreamReader,
+                        writer: asyncio.StreamWriter,
+                        ctx: WorkerContext) -> None:
+    cid: int | None = None
+
+    def parse_requested_cid(request_line: str) -> int | None:
+        from urllib.parse import parse_qs, urlparse
+        q = parse_qs(urlparse(request_line).query)
+        vals = q.get("cid")
+        if not vals:
+            return None
+        try:
+            return int(vals[0].split(" ", 1)[0])
+        except (ValueError, TypeError):
+            return None
+
+    try:
+        try:
+            request = await reader.readuntil(b"\r\n\r\n")
+            lines = request.decode("utf-8", errors="ignore").split("\r\n")
+            requested_cid = parse_requested_cid(lines[0])
+
+            ws_key = next(
+                (l.split(":", 1)[1].strip() for l in lines
+                if l.lower().startswith("sec-websocket-key:")),
+                None)
+            if not ws_key:
+                return
+
+            accept_key = base64.b64encode(
+                hashlib.sha1((ws_key + config.WS_GUID).encode("utf-8")).digest()
+            ).decode("utf-8")
+
+            status = "NEW"
+            session_state_from_handoff: bytes | None = None
+
+            if requested_cid is not None:
+                reply = await ctx.ask(
+                    requested_cid,
+                    utils.u8(constants.DISPATCHER_CMD_QUERYCID) + utils.u64(requested_cid))
+                op = reply[0]
+                if op == constants.DISPATCHER_RESPONSE_OK_SAME:
+                    cid = int.from_bytes(reply[1:9], "big")
+                    status = "RESUME"
+                elif op == constants.DISPATCHER_RESPONSE_OK_RENEW:
+                    cid = int.from_bytes(reply[1:9], "big")
+                    status = "NEW"
+                elif op == constants.DISPATCHER_RESPONSE_OK_TRANSFER:
+                    cid = int.from_bytes(reply[1:9], "big")
+                    holder_id = reply[9]
+                    logging.info("[W%d] cid=%d owned by worker %d; requesting handoff",
+                         ctx.worker_id, requested_cid, holder_id)
+                    claim_reply = await ctx.ask(
+                        requested_cid,
+                        utils.u8(constants.DISPATCHER_CMD_CLAIMCID) + utils.u64(requested_cid) + utils.u8(holder_id),
+                        timeout=10.0)
+                    if claim_reply[0] != constants.DISPATCHER_RESPONSE_TRANSFER_DONE:
+                        logging.info(f"[W{ctx.worker_id}] transfer aborted for {requested_cid}")
+                        return
+                    blob = await HandoffTransport.recv_state(requested_cid)
+                    if blob is None:
+                        logging.warning(f"[W{ctx.worker_id}] handoff file missing for {requested_cid}")
+                        return
+                    session_state_from_handoff = blob
+                    cid = requested_cid
+                    status = "RESUME"
+                else:
+                    logging.info(f"[W{ctx.worker_id}] dispatcher ABORT for {requested_cid}")
+                    return
+            else:
+                cid = ctx.alloc_cid()
+                if cid is not None:
+                    ctx.conn.send_bytes(utils.u8(constants.DISPATCHER_CMD_STORECID) + utils.u64(cid))
+
+            # From here on, cid is fixed and (for the transfer case) the
+            # invariant cid & 0xFF == ctx.worker_id holds because the
+            # dispatcher flipped its map before sending TRANSFER_DONE.
+            assert cid is not None
+            if session_state_from_handoff:
+                ctx.conn.send_bytes(
+                    utils.u8(constants.DISPATCHER_CMD_INSTALL_STATE) + utils.u64(cid) +
+                    utils.u32(len(session_state_from_handoff)) + session_state_from_handoff)
+
+            ctx.install_writer(cid, writer)
+
+            response = (
+                "HTTP/1.1 101 Switching Protocols\r\n"
+                "Upgrade: websocket\r\n"
+                "Connection: Upgrade\r\n"
+                f"Sec-WebSocket-Accept: {accept_key}\r\n\r\n"
+            )
+            writer.write(response.encode("utf-8"))
+            await writer.drain()
+            writer.write(build_ws_frame_from_bytes(
+                f"CID|{cid}|{status}".encode("utf-8")))
+            await writer.drain()
+
+            logging.info(f"[W{ctx.worker_id}] conn {status} cid={cid}")
+
+            while True:
+                frame = await read_ws_frame(reader)
+
+                if frame is None:
+                    break
+                opcode, body = frame
+                if opcode == 8:
+                    break
+                if opcode not in (1, 2):
+                    continue
+
+                #logging.info(f"[W{ctx.worker_id}] msg {body}")
+
+                # traffic layer is protocol-agnostic: forward cid + bytes
+                ctx.conn.send_bytes(
+                    utils.u8(constants.DISPATCHER_CMD_TOLOGIC) + utils.u64(cid) +
+                    utils.u32(len(body)) + body)
+
+        except DispatcherTimeout as e:
+            logging.info(f"[W{ctx.worker_id}] handshake aborted: {e}")
+            return
+        except (asyncio.IncompleteReadError, ConnectionResetError) as e:
+            logging.info(f"[W{ctx.worker_id}] client disconnected: {e!r}")
+            if cid is not None:
+                ctx.conn.send_bytes(utils.u8(constants.DISPATCHER_CMD_CLIENT_DISCONNECT) + utils.u64(cid) +
+                                    utils.u32(0))
+            else:
+                logging.warning(f"[W{ctx.worker_id}] cid was None in disconnect")
+            return
+    finally:
+        if cid is not None:
+            ctx.drop_cid(cid)
+        with contextlib.suppress(Exception):
+            writer.close()
+            await writer.wait_closed()
+
+async def handle_cleanup(ctx: WorkerContext) -> None:
+
+    while True:
+        # Do all such cleanup tasks where we can afford a granularity of 1h. Always does it on process start too.
+        # Anything you want to clean this way must have placed a timestamp in seconds somewhere.
+        ts_now = int(datetime.today().timestamp())
+
+        # We keep a retired cid for 3-4 hours (depending on how much sleep there was left when it was placed).
+        ctx.retired_cids = {k: v for k, v in ctx.retired_cids.items() if v+3*60*60 > ts_now}
+
+        # Sleep for 1h. If more frequent cleanup is needed later for other things, decrease this.
+        await asyncio.sleep(60 * 60)
+
+async def handle_worker_conn(ctx: WorkerContext) -> None:
+    loop = asyncio.get_running_loop()
+
+    def blocking_recv() -> bytes:
+        return ctx.conn.recv_bytes()
+
+    try:
+        while True:
+            data = await loop.run_in_executor(None, blocking_recv)
+            cmd_id = data[0]
+
+            if cmd_id == constants.DISPATCHER_CMD_HANDOFF_REQUEST:
+                cid = int.from_bytes(data[1:9], "big")
+                # Holder side. UDP-like model: we do not transfer any in-flight bytes; the acceptor will resync from
+                # game logic.
+                writer = ctx.drop_cid(cid)
+                if writer is not None:
+                    with contextlib.suppress(Exception):
+                        writer.write(build_ws_frame_from_bytes(b""))  # close frame
+                        writer.close()
+                        await writer.wait_closed()
+
+                # Session state is produced by the game-logic side. The traffic layer treats it as an opaque blob.
+                # Replace `ctx.collect_session_state(cid)` with whatever call your game-logic interface exposes; in the
+                # v1 "UDP-like" model the blob may be empty and game logic will resync by pushing a full snapshot after
+                # the transfer completes.
+                blob = await ctx.collect_session_state(cid) if hasattr(ctx, "collect_session_state") else b""
+                ctx.retired_cids[cid] = int(datetime.today().timestamp())
+                await HandoffTransport.send_state(cid, blob)
+                ctx.conn.send_bytes(utils.u8(constants.DISPATCHER_CMD_HANDOFF_DONE) + utils.u64(cid))
+
+            elif cmd_id == constants.GAMELOGIC_MSG_TO_CLIENT:
+                cid = int.from_bytes(data[1:9], "big")
+                payload = data[9:]
+                writer = ctx.client_writers.get(cid)
+                if writer is None:
+                    # handshake not done yet (or transfer in progress)
+                    ctx.deferred_logic.setdefault(cid, []).append(payload)
+                    continue
+                with contextlib.suppress(Exception):
+                    writer.write(build_ws_frame_from_bytes(payload))
+                    await writer.drain()
+            elif cmd_id == constants.WORKER_INVALIDATE_ALL_CIDS:
+                logging.info("Invalidating all cids")
+                for cid in list(ctx.client_readers.keys()):
+                    ctx.drop_cid(cid)
+
+            elif cmd_id >= 0x80:
+                # a reply for some handshake: cid follows in bytes 1..9
+                cid = int.from_bytes(data[1:9], "big")
+                ctx.deliver_reply(cid, data)
+
+            else:
+                logging.warning(f"[W{ctx.worker_id}] unknown dispatcher cmd {cmd_id:#x}")
+
+    except (EOFError, ConnectionResetError, OSError):
+        raise
+
+async def worker_loop(worker_id: int, host: str, port: int,
+                      conn: Connection, log_queue: multiprocessing.Queue) -> None:
+    ctx = WorkerContext(worker_id, conn)
+    server = await asyncio.start_server(
+        lambda r, w: handle_client(r, w, ctx),
+        host=host, port=port, reuse_port=True,
+    )
+    worker_task = asyncio.create_task(handle_worker_conn(ctx))
+
+    root = logging.getLogger()
+    root.addHandler(logging.handlers.QueueHandler(log_queue))
+    root.setLevel(logging.INFO)
+    logging.info(f"[W{worker_id}] listening on {port}")
+    cleanup_task = asyncio.create_task(handle_cleanup(ctx))
+    async with server:
+        await asyncio.gather(server.serve_forever(), worker_task, cleanup_task)
+
+def start_worker_process(worker_id: int, host: str, port: int,
+                         conn: Connection, log_queue: multiprocessing.Queue) -> None:
+    try:
+        asyncio.run(worker_loop(worker_id, host, port, conn, log_queue))
+    except (KeyboardInterrupt, ConnectionResetError):
+        pass
