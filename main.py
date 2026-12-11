@@ -13,7 +13,6 @@ import utils
 import config
 import dispatcher
 import worker
-#import constants
 
 UDS_PATH = utils.pick_temp_dir() + "/" + config.LOGIC_SOCK_RELATIVE_DIR
 
@@ -59,16 +58,11 @@ def get_reserved_core_ids() -> set[int]:
     return {all_cpus[-1]}  # Example: pinning to the last logical core
 
 
-
-
-
-# ---------------------------------------------------------------------------
-# Entry point
-# ---------------------------------------------------------------------------
 if __name__ == "__main__":
     main_log_queue = multiprocessing.Queue(-1)
     log_proc = multiprocessing.Process(target=logger.listener_process, args=(main_log_queue,))
     log_proc.start()
+    utils.tune_process(5, None)
     num_workers = max(1, (os.cpu_count() or 4) - 2)
     if num_workers > 255:
         raise SystemExit("worker index must fit in 8 bits")

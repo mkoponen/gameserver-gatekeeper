@@ -94,9 +94,6 @@ async def read_handoff(cid: int, dir_par: str, timeout: float = 2.0) -> bytes | 
             await asyncio.sleep(0.005)
 
 
-# ---------------------------------------------------------------------------
-# Worker
-# ---------------------------------------------------------------------------
 class WorkerContext:
     def __init__(self, worker_id: int, conn: Connection):
         self.worker_id = worker_id
@@ -402,6 +399,7 @@ async def worker_loop(worker_id: int, host: str, port: int,
 def start_worker_process(worker_id: int, host: str, port: int,
                          conn: Connection, log_queue: multiprocessing.Queue) -> None:
     try:
+        utils.tune_process(19, None)
         asyncio.run(worker_loop(worker_id, host, port, conn, log_queue))
     except (KeyboardInterrupt, ConnectionResetError):
         pass
