@@ -1,3 +1,5 @@
+from pathlib import Path
+
 import utils
 import constants
 import struct
@@ -22,7 +24,7 @@ import config
 # Prefers /var/run if it can be written to, defaults to /tmp if not.
 _HANDOFF_DIR = utils.pick_temp_dir()
 # Socket to leankeeper
-_FRONT = "/tmp/game_front.sock"
+_LEANKEEPER_SOCK = "/tmp/game_front.sock"
 # Only connect to extranet through leankeeper
 _ALLOW_RAW_EXTRANET = False
 
@@ -435,9 +437,14 @@ async def handle_worker_conn(ctx: WorkerContext) -> None:
 
 async def leankeeper_task(ctx: WorkerContext) -> None:    
     # Listen to the leankeeper binary through its domain socket
+    _path = Path(_LEANKEEPER_SOCK)
+    if not _path.exists():
+        logging.warning("Leankeeper socket not found, waiting for it to appear")
+    while not _path.exists():
+        await asyncio.sleep(0.5)
     
     ch = socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET)
-    ch.connect(_FRONT)
+    ch.connect(_LEANKEEPER_SOCK)
     ch.send(bytes([ctx.worker_id]))  # registration: one byte
     ch.setblocking(False)
     loop = asyncio.get_running_loop()
