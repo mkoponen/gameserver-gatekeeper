@@ -19,8 +19,11 @@ import socket
 from dispatcher import DispatcherTimeout
 import config
 
+# Prefers /var/run if it can be written to, defaults to /tmp if not.
 _HANDOFF_DIR = utils.pick_temp_dir()
+# Socket to leankeeper
 _FRONT = "/tmp/game_front.sock"
+# Only connect to extranet through leankeeper
 _ALLOW_RAW_EXTRANET = False
 
 # For future, if mid-stream handoff is needed later
@@ -101,23 +104,25 @@ class WorkerContext:
     def __init__(self, worker_id: int, conn: Connection):
         self.worker_id = worker_id
         self.conn = conn
+        
+        # StreamReaders and StreamWriters to all connected front-end clients, and pending tasks
         self.client_writers: dict[int, asyncio.StreamWriter] = {}
         self.client_readers: dict[int, asyncio.StreamReader] = {}
         self.client_tasks: dict[int, asyncio.Task] = {}
-        # per-cid future for the single in-flight dispatcher reply that
-        # belongs to this cid's handshake. Replaces the old global
-        # `waiting_reply`. Keyed by cid; the handshake for a given cid is
-        # strictly sequential so one slot is enough.
         self.pending_reply: dict[int, asyncio.Future] = {}
+        
         # incoming spontaneous logic messages that arrive for a cid whose
         # handshake has not completed yet; delivered once the writer is set.
         self.deferred_logic: dict[int, list[bytes]] = {}
+
+        # Cids that have been transferred, and hence we can't generate the same cid as new.
         self.retired_cids: dict[int, int] = {}
 
     def alloc_cid(self) -> int:
         worker_byte = self.worker_id & 0xFF
         while True:
             cid = (int.from_bytes(urandom(7), "big") << 8) | worker_byte
+            # Randomize again if already exists. Unlikely in the EXTREME but done for correctness
             if cid not in self.client_writers and cid not in self.retired_cids:
                 return cid
 
@@ -153,14 +158,16 @@ class WorkerContext:
 
 async def serve_leankeeper(sock, ctx):
     loop = asyncio.get_running_loop()
-    #peer = sock.getpeername()          # real client address, no PROXY needed
+    #peer = sock.getpeername()          # Real client address. Not currently needed.
     reader = asyncio.StreamReader(limit=65536)
     proto = asyncio.StreamReaderProtocol(reader)
     transport, _ = await loop.connect_accepted_socket(lambda: proto, sock)
     writer = asyncio.StreamWriter(transport, proto, reader, loop)
     await handle_client(reader, writer, ctx)
 
-def build_ws_frame_from_bytes(payload: bytes) -> bytes:  # defined once; kept here for readability
+# -- These two functions are standard boilerplate websocket stuff --
+
+def build_ws_frame_from_bytes(payload: bytes) -> bytes:
     n = len(payload)
     header = bytearray([0x81])
     if n < 126:
@@ -193,6 +200,7 @@ async def read_ws_frame(reader: asyncio.StreamReader) -> tuple[int, bytes] | Non
 async def handle_client(reader: asyncio.StreamReader,
                         writer: asyncio.StreamWriter,
                         ctx: WorkerContext) -> None:
+    # Something is coming from the front-end
     cid: int | None = None
 
     def parse_requested_cid(request_line: str) -> int | None:
@@ -202,12 +210,15 @@ async def handle_client(reader: asyncio.StreamReader,
         if not vals:
             return None
         try:
+            # Split by space, because the final get-parameter would come with some other stuff,
+            # separated by a space
             return int(vals[0].split(" ", 1)[0])
         except (ValueError, TypeError):
             return None
 
     try:
         try:
+            # Standard stuff for reading websockets, found in any tutorial.
             request = await reader.readuntil(b"\r\n\r\n")
             lines = request.decode("utf-8", errors="ignore").split("\r\n")
             requested_cid = parse_requested_cid(lines[0])
@@ -223,8 +234,13 @@ async def handle_client(reader: asyncio.StreamReader,
                 hashlib.sha1((ws_key + config.WS_GUID).encode("utf-8")).digest()
             ).decode("utf-8")
 
+            # From here, it's no longer standard stuff. We define the response to asking for a cid during handshake
+
             status = "NEW"
             session_state_from_handoff: bytes | None = None
+
+            # The client is trying to resume. We don't just outright trust it, we ask the dispatcher. It may answer in
+            # several different ways, obvious from the constant names.
 
             if requested_cid is not None:
                 reply = await ctx.ask(
@@ -253,13 +269,17 @@ async def handle_client(reader: asyncio.StreamReader,
                     if blob is None:
                         logging.warning(f"[W{ctx.worker_id}] handoff file missing for {requested_cid}")
                         return
+                        
+                    # Not currently put into any good use. Might eventually remove entirely.
                     session_state_from_handoff = blob
+                    
                     cid = requested_cid
                     status = "RESUME"
                 else:
                     logging.info(f"[W{ctx.worker_id}] dispatcher ABORT for {requested_cid}")
                     return
             else:
+                # Client didn't request resume. We assign it a new cid.
                 cid = ctx.alloc_cid()
                 if cid is not None:
                     ctx.conn.send_bytes(utils.u8(constants.DISPATCHER_CMD_STORECID) + utils.u64(cid))
@@ -274,6 +294,8 @@ async def handle_client(reader: asyncio.StreamReader,
                     utils.u32(len(session_state_from_handoff)) + session_state_from_handoff)
 
             ctx.install_writer(cid, writer)
+
+            # -- Standard websocket stuff --
 
             response = (
                 "HTTP/1.1 101 Switching Protocols\r\n"
@@ -290,10 +312,15 @@ async def handle_client(reader: asyncio.StreamReader,
             logging.info(f"[W{ctx.worker_id}] conn {status} cid={cid}")
 
             while True:
+                # Now the socket is fully established for this client. We listen to it until it is disconnected
+                # for one reason or the other. In other words, handle_client represents one websocket connection
+                # for one client for its entire lifetime.
                 frame = await read_ws_frame(reader)
 
                 if frame is None:
+                    # Some kind of an error. Quit handling this client.
                     break
+                # Opcodes are defined by the websocket protocol, not us.
                 opcode, body = frame
                 if opcode == 8:
                     break
@@ -406,7 +433,9 @@ async def handle_worker_conn(ctx: WorkerContext) -> None:
         raise
 
 
-async def leankeeper_task(ctx: WorkerContext) -> None:
+async def leankeeper_task(ctx: WorkerContext) -> None:    
+    # Listen to the leankeeper binary through its domain socket
+    
     ch = socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET)
     ch.connect(_FRONT)
     ch.send(bytes([ctx.worker_id]))  # registration: one byte
@@ -439,35 +468,40 @@ async def leankeeper_task(ctx: WorkerContext) -> None:
     logging.debug(f"worker {ctx.worker_id} registered to leankeeper")
 
     try:
-        # Odottaa kunnes front sulkee yhteyden tai taski perutaan (CancelledError)
+        # Waits until leankeeper disconnects or the task is cancelled (CancelledError)
         await stop_event.wait()
-    finally:
-        # Siivotaan resurssit aina, vaikka muu ohjelma kaatuisi tai sammutettaisiin
+    finally:        
         loop.remove_reader(ch.fileno())
         ch.close()
 
 
 async def worker_loop(worker_id: int, host: str | None, port: int,
                       conn: Connection, log_queue: multiprocessing.Queue) -> None:
+    # Main "loop" of the worker (looping happens inside gather, so there is no "while")
     ctx = WorkerContext(worker_id, conn)
     server = None
-    if host is None:
+    if host is not None:
+        # host is usually none, which means we only listen to extranet through leankeeper
         server = await asyncio.start_server(
             lambda r, w: handle_client(r, w, ctx),
             host=host, port=port, reuse_port=True,
         )
+    # Handler for the connection to dispatcher
     worker_task = asyncio.create_task(handle_worker_conn(ctx))
 
     root = logging.getLogger()
     root.addHandler(logging.handlers.QueueHandler(log_queue))
     root.setLevel(logging.INFO)
     logging.info(f"[W{worker_id}] listening on {port}")
+
+    # Heartbeat and all cleanup
     periodic_task = asyncio.create_task(handle_periodic_tasks(ctx))
 
     if server is not None:
         async with server:
             await asyncio.gather(server.serve_forever(), worker_task, periodic_task, leankeeper_task(ctx))
     else:
+        # Skip the direct-to-extranet handler
         await asyncio.gather(worker_task, periodic_task, leankeeper_task(ctx))
 
 def start_worker_process(worker_id: int, host: str | None, port: int,
