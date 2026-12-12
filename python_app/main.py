@@ -60,16 +60,26 @@ def get_reserved_core_ids() -> set[int]:
 
 
 if __name__ == "__main__":
+    # So that different processes can share a logger, we do it the standard way using a queue
     main_log_queue = multiprocessing.Queue(-1)
+    # Logger has a feature exactly for this purpose, we're just going through the boilerplate
     log_proc = multiprocessing.Process(target=logger.listener_process, args=(main_log_queue,))
     log_proc.start()
-    utils.tune_process(5, None)
+    
+    # The architecture works best when the game logic is at the highest priority, then dispatcher, then worker.
+    # If permissions allow, this will also leave one physical core for the logic process by setting affinity.
+    # If it doesn't succeed, we silently continue with just the nice.
+    utils.tune_process(5, None)    
     num_workers = max(1, (os.cpu_count() or 4) - 2)
+    
     if num_workers > 255:
         raise SystemExit("worker index must fit in 8 bits")
 
+    # We create bidirectional pipes between the dispatcher and all the workers. These dicts contain the two ends
+    # of all the pipes.
     dispatcher_ends: dict[int, Connection] = {}
     worker_ends: dict[int, Connection] = {}
+    
     for i in range(1, num_workers + 1):
         d_end: Connection[Any, Any]
         w_end: Connection[Any, Any]
@@ -78,11 +88,18 @@ if __name__ == "__main__":
         dispatcher_ends[i] = d_end
         worker_ends[i] = w_end
 
+    # We need a way to figure out what connection ID goes to what worker.
     cid_to_worker: dict[int, int] = {}
+
+    # We also need to be able to find the process by its index. Again, dispatcher is 0.
     procs: dict[int, multiprocessing.Process] = {}
+
+    # There is also a control pipe between the main process (this), and the dispatcher
     ctl_parent = None
 
     try:
+        # -- Start dispatcher and workers --
+        
         ctl_dispatcher, ctl_parent = multiprocessing.Pipe()
         p0 = multiprocessing.Process(
             target=dispatcher.start_dispatcher_process,
@@ -95,13 +112,18 @@ if __name__ == "__main__":
                 args=(i, RAW_EXTRANET_ADDR, config.PUBLIC_PORT, worker_ends[i], main_log_queue))
             p.start(); procs[i] = p
 
+        # Now we enter the loop of the main process where we remain until shutdown
         while True:
             try:
+                # We watch for messages from dispatcher
                 msg = ctl_parent.recv()
             except EOFError:
                 logging.error("[main] dispatcher died; shutting down")
                 break
+            # Dispatcher is responsible for informing us that one of its workers died
             if msg[0] == "worker_died":
+
+                # -- But we are responsible for the cleanup --
                 wid = msg[1]
                 # reap the dead worker (it has already exited)
                 old = procs[wid]
@@ -121,11 +143,13 @@ if __name__ == "__main__":
                 new_process.start()
                 procs[wid] = new_process
             elif msg[0] == "shutdown":
+                # Dispatcher tells us to shut the entire system down, so we exit the loop
                 break
 
     except KeyboardInterrupt:
         pass
     finally:
+        # -- Lots of cleanup to do in case of exception --
         with contextlib.suppress(Exception):
             if ctl_parent is not None:
                 ctl_parent.send(("shutdown",))  # tell dispatcher to stop
