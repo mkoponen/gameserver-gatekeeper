@@ -2,7 +2,7 @@ import utils
 import constants
 import struct
 import tempfile
-from os import fdopen, fsync, rename, path, unlink, urandom
+from os import fdopen, fsync, rename, path, unlink, urandom, close
 import contextlib
 from time import monotonic
 import asyncio
@@ -14,12 +14,14 @@ import base64
 import hashlib
 from datetime import datetime
 import multiprocessing
+import socket
 
 from dispatcher import DispatcherTimeout
 import config
 
 _HANDOFF_DIR = utils.pick_temp_dir()
 _FRONT = "/tmp/game_front.sock"
+_ALLOW_RAW_EXTRANET = False
 
 # For future, if mid-stream handoff is needed later
 class HandoffSnapshot:
@@ -148,6 +150,15 @@ class WorkerContext:
         self.client_readers.pop(cid, None)
         self.deferred_logic.pop(cid, None)
         return writer
+
+async def serve_leankeeper(sock, ctx):
+    loop = asyncio.get_running_loop()
+    #peer = sock.getpeername()          # real client address, no PROXY needed
+    reader = asyncio.StreamReader(limit=65536)
+    proto = asyncio.StreamReaderProtocol(reader)
+    transport, _ = await loop.connect_accepted_socket(lambda: proto, sock)
+    writer = asyncio.StreamWriter(transport, proto, reader, loop)
+    await handle_client(reader, writer, ctx)
 
 def build_ws_frame_from_bytes(payload: bytes) -> bytes:  # defined once; kept here for readability
     n = len(payload)
@@ -394,13 +405,57 @@ async def handle_worker_conn(ctx: WorkerContext) -> None:
     except (EOFError, ConnectionResetError, OSError):
         raise
 
-async def worker_loop(worker_id: int, host: str, port: int,
+
+async def leankeeper_task(ctx: WorkerContext) -> None:
+    ch = socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+    ch.connect(_FRONT)
+    ch.send(bytes([ctx.worker_id]))  # registration: one byte
+    ch.setblocking(False)
+    loop = asyncio.get_running_loop()
+    stop_event = asyncio.Event()
+
+    def on_read():
+        while True:
+            try:
+                data, fds, flags, _ = socket.recv_fds(ch, 64, 1)
+            except BlockingIOError:
+                return
+
+            if not data:
+                logging.info(f"worker {ctx.worker_id} closed leankeeper connection")
+                stop_event.set()
+                return
+
+            if not fds or (flags & socket.MSG_CTRUNC):
+                for fd in fds:
+                    close(fd)  # never leak a truncated fd
+                continue
+
+            s = socket.socket(socket.AF_INET, socket.SOCK_STREAM, fileno=fds[0])
+            s.setblocking(False)
+            asyncio.create_task(serve_leankeeper(s, ctx))
+
+    loop.add_reader(ch.fileno(), on_read)
+    logging.debug(f"worker {ctx.worker_id} registered to leankeeper")
+
+    try:
+        # Odottaa kunnes front sulkee yhteyden tai taski perutaan (CancelledError)
+        await stop_event.wait()
+    finally:
+        # Siivotaan resurssit aina, vaikka muu ohjelma kaatuisi tai sammutettaisiin
+        loop.remove_reader(ch.fileno())
+        ch.close()
+
+
+async def worker_loop(worker_id: int, host: str | None, port: int,
                       conn: Connection, log_queue: multiprocessing.Queue) -> None:
     ctx = WorkerContext(worker_id, conn)
-    server = await asyncio.start_server(
-        lambda r, w: handle_client(r, w, ctx),
-        host=host, port=port, reuse_port=True,
-    )
+    server = None
+    if host is None:
+        server = await asyncio.start_server(
+            lambda r, w: handle_client(r, w, ctx),
+            host=host, port=port, reuse_port=True,
+        )
     worker_task = asyncio.create_task(handle_worker_conn(ctx))
 
     root = logging.getLogger()
@@ -409,10 +464,13 @@ async def worker_loop(worker_id: int, host: str, port: int,
     logging.info(f"[W{worker_id}] listening on {port}")
     periodic_task = asyncio.create_task(handle_periodic_tasks(ctx))
 
-    async with server:
-        await asyncio.gather(server.serve_forever(), worker_task, periodic_task)
+    if server is not None:
+        async with server:
+            await asyncio.gather(server.serve_forever(), worker_task, periodic_task, leankeeper_task(ctx))
+    else:
+        await asyncio.gather(worker_task, periodic_task, leankeeper_task(ctx))
 
-def start_worker_process(worker_id: int, host: str, port: int,
+def start_worker_process(worker_id: int, host: str | None, port: int,
                          conn: Connection, log_queue: multiprocessing.Queue) -> None:
     try:
         utils.tune_process(19, None)

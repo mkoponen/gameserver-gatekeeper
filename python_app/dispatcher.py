@@ -82,7 +82,7 @@ async def dispatcher_loop(dispatcher_conns: dict[int, Connection],
                 if len(line) < 9:
                     continue
                 cid_bytes = line[0:8]
-                cid = int.from_bytes(cid_bytes, "big")
+                cid = int.from_bytes(cid_bytes, "big", signed=False)
                 cmd_id = line[8]
                 body = line[9:].strip()
                 if cid not in cid_to_worker_par:
@@ -170,7 +170,8 @@ async def dispatcher_loop(dispatcher_conns: dict[int, Connection],
                 conn.send_bytes(utils.u8(constants.DISPATCHER_RESPONSE_OK_SAME) + utils.u64(cid))
             else:
                 if owner is not None:
-                    conn.send_bytes(utils.u8(constants.DISPATCHER_RESPONSE_OK_TRANSFER) + utils.u64(cid) + utils.u8(owner))
+                    conn.send_bytes(
+                        utils.u8(constants.DISPATCHER_RESPONSE_OK_TRANSFER) + utils.u64(cid) + utils.u8(owner))
 
         elif cmd_id == constants.DISPATCHER_CMD_STORECID:
             cid = int.from_bytes(payload_par[1:9], "big")

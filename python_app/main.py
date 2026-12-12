@@ -15,6 +15,8 @@ import dispatcher
 import worker
 
 UDS_PATH = utils.pick_temp_dir() + "/" + config.LOGIC_SOCK_RELATIVE_DIR
+RAW_EXTRANET_ADDR = None
+
 def get_target_worker_count() -> int:
     """
     Calculates workers: Physical cores - 1.
@@ -90,7 +92,7 @@ if __name__ == "__main__":
         for i in range(1, num_workers + 1):
             p = multiprocessing.Process(
                 target=worker.start_worker_process,
-                args=(i, "0.0.0.0", config.PUBLIC_PORT, worker_ends[i], main_log_queue))
+                args=(i, RAW_EXTRANET_ADDR, config.PUBLIC_PORT, worker_ends[i], main_log_queue))
             p.start(); procs[i] = p
 
         while True:
