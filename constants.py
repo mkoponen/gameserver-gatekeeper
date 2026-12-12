@@ -16,6 +16,7 @@ DISPATCHER_CMD_HANDOFF_DONE = 0x04   # cid(8)
 DISPATCHER_CMD_HANDOFF_REQUEST = 0x05   # cid(8) + requester_worker_id(1)
 DISPATCHER_CMD_INSTALL_STATE = 0x06
 DISPATCHER_CMD_CLIENT_DISCONNECT = 0x07
+DISPATCHER_CMD_HEARTBEAT = 0x08
 
 # base64 encoded bytes until \n
 GAMELOGIC_MSG_TO_CLIENT = 0x00
@@ -29,3 +30,7 @@ INTERNAL_TO_PROTO = {
 
 HANDOFF_MAGIC: bytes = b"HOF1"
 HANDOFF_VERSION = 0
+
+
+if __name__ == "__main__":
+    print("This is a helper module")

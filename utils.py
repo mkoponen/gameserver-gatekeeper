@@ -119,3 +119,7 @@ def pick_temp_dir() -> str:
         except OSError:
             continue
     raise RuntimeError("No writable temp directory")
+
+
+if __name__ == "__main__":
+    print("This is a helper module")

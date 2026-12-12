@@ -19,6 +19,7 @@ from dispatcher import DispatcherTimeout
 import config
 
 _HANDOFF_DIR = utils.pick_temp_dir()
+_FRONT = "/tmp/game_front.sock"
 
 # For future, if mid-stream handoff is needed later
 class HandoffSnapshot:
@@ -172,7 +173,10 @@ async def read_ws_frame(reader: asyncio.StreamReader) -> tuple[int, bytes] | Non
     mask = await reader.readexactly(4) if masked else b"\x00\x00\x00\x00"
     body = await reader.readexactly(n)
     if masked:
-        body = bytes(b ^ mask[j % 4] for j, b in enumerate(body))
+        m = (mask * (n // 4 + 1))[:n]
+        body = (int.from_bytes(body, "big") ^ int.from_bytes(m, "big")).to_bytes(n, "big")
+        # Optimization for this original line:
+        # body = bytes(b ^ mask[j % 4] for j, b in enumerate(body))
     return opcode, body
 
 async def handle_client(reader: asyncio.StreamReader,
@@ -308,18 +312,29 @@ async def handle_client(reader: asyncio.StreamReader,
             writer.close()
             await writer.wait_closed()
 
-async def handle_cleanup(ctx: WorkerContext) -> None:
+async def handle_periodic_tasks(ctx: WorkerContext) -> None:
 
     while True:
-        # Do all such cleanup tasks where we can afford a granularity of 1h. Always does it on process start too.
-        # Anything you want to clean this way must have placed a timestamp in seconds somewhere.
         ts_now = int(datetime.today().timestamp())
 
-        # We keep a retired cid for 3-4 hours (depending on how much sleep there was left when it was placed).
+        # We keep a retired cid for 3 hours
         ctx.retired_cids = {k: v for k, v in ctx.retired_cids.items() if v+3*60*60 > ts_now}
 
-        # Sleep for 1h. If more frequent cleanup is needed later for other things, decrease this.
-        await asyncio.sleep(60 * 60)
+        # If it looks like we're in a livelock situation (like busyloop, but harder to detect) we may see it
+        # from sleep taking way too long. If it does, we merely don't send the heartbeat. If it happens many
+        # enough times in a row, the dispatcher will take appropriate action. This process doesn't need to
+        # worry about what it might be.
+        t0 = monotonic()
+        await asyncio.sleep(0.1)
+        elapsed = monotonic() - t0
+
+        if elapsed <= 0.4:
+            logging.debug(f"[W{ctx.worker_id}] send heartbeat")
+            ctx.conn.send_bytes(utils.u8(constants.DISPATCHER_CMD_HEARTBEAT))
+        else:
+            logging.warning(f"[W{ctx.worker_id}] skip heartbeat because system too slow")
+
+        await asyncio.sleep(5)
 
 async def handle_worker_conn(ctx: WorkerContext) -> None:
     loop = asyncio.get_running_loop()
@@ -392,9 +407,10 @@ async def worker_loop(worker_id: int, host: str, port: int,
     root.addHandler(logging.handlers.QueueHandler(log_queue))
     root.setLevel(logging.INFO)
     logging.info(f"[W{worker_id}] listening on {port}")
-    cleanup_task = asyncio.create_task(handle_cleanup(ctx))
+    periodic_task = asyncio.create_task(handle_periodic_tasks(ctx))
+
     async with server:
-        await asyncio.gather(server.serve_forever(), worker_task, cleanup_task)
+        await asyncio.gather(server.serve_forever(), worker_task, periodic_task)
 
 def start_worker_process(worker_id: int, host: str, port: int,
                          conn: Connection, log_queue: multiprocessing.Queue) -> None:
@@ -403,3 +419,6 @@ def start_worker_process(worker_id: int, host: str, port: int,
         asyncio.run(worker_loop(worker_id, host, port, conn, log_queue))
     except (KeyboardInterrupt, ConnectionResetError):
         pass
+
+if __name__ == "__main__":
+    print("This is a helper module")

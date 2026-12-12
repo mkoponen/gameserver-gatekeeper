@@ -66,3 +66,7 @@ def listener_process(queue):
     finally:
         handler.flush()
         handler.close()
+
+
+if __name__ == "__main__":
+    print("This is a helper module")
