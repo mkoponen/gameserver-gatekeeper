@@ -119,6 +119,7 @@ class WorkerContext:
 
         # Cids that have been transferred, and hence we can't generate the same cid as new.
         self.retired_cids: dict[int, int] = {}
+        self.msg_len_limit = 65535
 
     def alloc_cid(self) -> int:
         worker_byte = self.worker_id & 0xFF
@@ -206,7 +207,7 @@ def build_ws_frame_from_bytes(payload: bytes) -> bytes:
         header.append(127); header.extend(n.to_bytes(8, "big"))
     return bytes(header) + payload
 
-async def read_ws_frame(reader: asyncio.StreamReader) -> tuple[int, bytes] | None:
+async def read_ws_frame(reader: asyncio.StreamReader, ctx: WorkerContext) -> tuple[int, bytes] | None:
     """Return (opcode, payload) or None on clean close."""
 
     header = await read_safely_exactly(reader, 2)
@@ -227,6 +228,9 @@ async def read_ws_frame(reader: asyncio.StreamReader) -> tuple[int, bytes] | Non
         if num_in_bytes is None:
             return None
         n = int.from_bytes(num_in_bytes, "big")
+        if n > ctx.msg_len_limit:
+            logging.warning(f"[W{ctx.worker_id}] too many bytes in websocket frame: {n}")
+            return None
     if masked:
         bytes_from_socket = await read_safely_exactly(reader, 4)
         if bytes_from_socket is None:
@@ -365,7 +369,7 @@ async def handle_client(reader: asyncio.StreamReader,
                 # Now the socket is fully established for this client. We listen to it until it is disconnected
                 # for one reason or the other. In other words, handle_client represents one websocket connection
                 # for one client for its entire lifetime.
-                frame = await read_ws_frame(reader)
+                frame = await read_ws_frame(reader, ctx)
 
                 if frame is None:
                     # Some kind of an error. Quit handling this client.
@@ -378,9 +382,15 @@ async def handle_client(reader: asyncio.StreamReader,
                     continue
 
                 # traffic layer is protocol-agnostic: forward cid + bytes
+
+                msg_len = len(body)
+                if msg_len > ctx.msg_len_limit:
+                    logging.warning(f"[W{ctx.worker_id}] too long message from client: {msg_len} bytes")
+                    continue
+
                 ctx.conn.send_bytes(
                     utils.u8(constants.DISPATCHER_CMD_TOLOGIC) + utils.u64(cid) +
-                    utils.u32(len(body)) + body)
+                    utils.u32(msg_len) + body)
 
         except DispatcherTimeout as e:
             logging.info(f"[W{ctx.worker_id}] handshake aborted: {e}")
