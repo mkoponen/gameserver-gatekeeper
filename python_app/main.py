@@ -137,9 +137,10 @@ if __name__ == "__main__":
                 ctl_parent.send(("new_conn", wid, d_end))
                 dispatcher_ends[wid] = d_end
                 worker_ends[wid] = w_end
-                new_process = multiprocessing.Process(
-                    target=worker.start_worker_process,
-                    args=(wid, "0.0.0.0", config.PUBLIC_PORT, w_end, main_log_queue))
+
+                new_process = multiprocessing.Process(target=worker.start_worker_process,
+                                                      args=(wid, RAW_EXTRANET_ADDR, config.PUBLIC_PORT, w_end,
+                                                            main_log_queue))
                 new_process.start()
                 procs[wid] = new_process
             elif msg[0] == "shutdown":

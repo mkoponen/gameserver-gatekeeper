@@ -169,6 +169,32 @@ async def serve_leankeeper(sock, ctx):
 
 # -- These two functions are standard boilerplate websocket stuff --
 
+async def read_safely_until(reader: asyncio.StreamReader, terminator: bytes, ctx: WorkerContext) -> bytes | None:
+    try:
+        async with asyncio.timeout(5.0):
+            data = await reader.readuntil(terminator)
+            return data
+    except asyncio.TimeoutError:
+        logging.warning(f"[W{ctx.worker_id}] read timeout in worker")
+    except asyncio.LimitOverrunError:
+        logging.warning(f"[W{ctx.worker_id}] client sent too much data without expected terminator")
+
+    return None
+
+async def read_safely_exactly(reader: asyncio.StreamReader, num: int) -> bytes | None:
+    if num < 20:
+        timeout = 1.0
+    else:
+        timeout = 5.0
+    try:
+        async with asyncio.timeout(timeout):
+            data = await reader.readexactly(num)
+            return data
+    except asyncio.TimeoutError:
+        pass
+
+    return None
+
 def build_ws_frame_from_bytes(payload: bytes) -> bytes:
     n = len(payload)
     header = bytearray([0x81])
@@ -182,16 +208,36 @@ def build_ws_frame_from_bytes(payload: bytes) -> bytes:
 
 async def read_ws_frame(reader: asyncio.StreamReader) -> tuple[int, bytes] | None:
     """Return (opcode, payload) or None on clean close."""
-    header = await reader.readexactly(2)
+
+    header = await read_safely_exactly(reader, 2)
+    if header is None:
+        return None
     opcode = header[0] & 0x0F
     masked = (header[1] & 0x80) != 0
     n = header[1] & 0x7F
+
     if n == 126:
-        n = int.from_bytes(await reader.readexactly(2), "big")
+        num_in_bytes = await read_safely_exactly(reader, 2)
+        if num_in_bytes is None:
+            return None
+        n = int.from_bytes(num_in_bytes)
     elif n == 127:
-        n = int.from_bytes(await reader.readexactly(8), "big")
-    mask = await reader.readexactly(4) if masked else b"\x00\x00\x00\x00"
-    body = await reader.readexactly(n)
+        num_in_bytes = await read_safely_exactly(reader, 8)
+
+        if num_in_bytes is None:
+            return None
+        n = int.from_bytes(num_in_bytes, "big")
+    if masked:
+        bytes_from_socket = await read_safely_exactly(reader, 4)
+        if bytes_from_socket is None:
+            return None
+        mask = bytes_from_socket
+    else:
+        mask = b"\x00\x00\x00\x00"
+
+    body = await read_safely_exactly(reader, n)
+    if body is None:
+        return None
     if masked:
         m = (mask * (n // 4 + 1))[:n]
         body = (int.from_bytes(body, "big") ^ int.from_bytes(m, "big")).to_bytes(n, "big")
@@ -221,7 +267,9 @@ async def handle_client(reader: asyncio.StreamReader,
     try:
         try:
             # Standard stuff for reading websockets, found in any tutorial.
-            request = await reader.readuntil(b"\r\n\r\n")
+            request = await read_safely_until(reader, b"\r\n\r\n", ctx)
+            if request is None:
+                return None
             lines = request.decode("utf-8", errors="ignore").split("\r\n")
             requested_cid = parse_requested_cid(lines[0])
 
@@ -230,7 +278,7 @@ async def handle_client(reader: asyncio.StreamReader,
                 if l.lower().startswith("sec-websocket-key:")),
                 None)
             if not ws_key:
-                return
+                return None
 
             accept_key = base64.b64encode(
                 hashlib.sha1((ws_key + config.WS_GUID).encode("utf-8")).digest()
@@ -266,11 +314,11 @@ async def handle_client(reader: asyncio.StreamReader,
                         timeout=10.0)
                     if claim_reply[0] != constants.DISPATCHER_RESPONSE_TRANSFER_DONE:
                         logging.info(f"[W{ctx.worker_id}] transfer aborted for {requested_cid}")
-                        return
+                        return None
                     blob = await HandoffTransport.recv_state(requested_cid)
                     if blob is None:
                         logging.warning(f"[W{ctx.worker_id}] handoff file missing for {requested_cid}")
-                        return
+                        return None
                         
                     # Not currently put into any good use. Might eventually remove entirely.
                     session_state_from_handoff = blob
@@ -279,7 +327,7 @@ async def handle_client(reader: asyncio.StreamReader,
                     status = "RESUME"
                 else:
                     logging.info(f"[W{ctx.worker_id}] dispatcher ABORT for {requested_cid}")
-                    return
+                    return None
             else:
                 # Client didn't request resume. We assign it a new cid.
                 cid = ctx.alloc_cid()
@@ -336,7 +384,7 @@ async def handle_client(reader: asyncio.StreamReader,
 
         except DispatcherTimeout as e:
             logging.info(f"[W{ctx.worker_id}] handshake aborted: {e}")
-            return
+            return None
         except (asyncio.IncompleteReadError, ConnectionResetError) as e:
             logging.info(f"[W{ctx.worker_id}] client disconnected: {e!r}")
             if cid is not None:
@@ -344,7 +392,7 @@ async def handle_client(reader: asyncio.StreamReader,
                                     utils.u32(0))
             else:
                 logging.warning(f"[W{ctx.worker_id}] cid was None in disconnect")
-            return
+            return None
     finally:
         if cid is not None:
             ctx.drop_cid(cid)
