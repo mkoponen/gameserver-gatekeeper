@@ -1,8 +1,12 @@
 import asyncio
+from concurrent.futures import Executor
+from concurrent.futures.thread import ThreadPoolExecutor
 from multiprocessing import Queue
+from queue import Queue as ThreadsafeQueue
+from queue import Empty as ThreadsafeQueueEmpty
 # noinspection protected-member
 from multiprocessing.connection import Connection
-from asyncio import StreamWriter
+from asyncio import StreamWriter, QueueFull
 import logging
 import logging.handlers
 import base64
@@ -27,6 +31,7 @@ UDS_PATH = utils.pick_temp_dir() + "/" + config.LOGIC_SOCK_RELATIVE_DIR
 # ---------------------------------------------------------------------------
 async def dispatcher_loop(dispatcher_conns: dict[int, Connection],
                           cid_to_worker_par: dict[int, int], ctl, log_queue: Queue) -> None:
+
     game_logic_writer: StreamWriter | None = None
     pending_transfer: dict[int, int] = {}
     root = logging.getLogger()
@@ -35,9 +40,12 @@ async def dispatcher_loop(dispatcher_conns: dict[int, Connection],
     # The boolean in the tuple means whether or not the heartbeat failure has already been handled. It is
     # reset on a valid heartbeat to False.
     worker_last_heartbeat = dict[int, tuple[float | int, bool]]()
+    worker_exec: dict[int, Executor] = {}
+    worker_exec_q: dict[int, ThreadsafeQueue] = {}
+    loop = asyncio.get_running_loop()
+
 
     async def ctl_reader() -> None:
-        loop = asyncio.get_running_loop()
         while True:
             # This loop listens to messages from the control pipe. Executor is more reliable on FreeBSD.
             _msg = await loop.run_in_executor(None, ctl.recv)
@@ -54,15 +62,14 @@ async def dispatcher_loop(dispatcher_conns: dict[int, Connection],
         # Handle any tasks we can do with a granularity of 30 seconds.
         blocking_sleep(30)
         mono_now = monotonic()
-        for wid in dispatcher_conns.keys():
-            if wid in worker_last_heartbeat and worker_last_heartbeat[wid][0] + 30 >= mono_now:
+        for _wid in dispatcher_conns.keys():
+            if _wid in worker_last_heartbeat and worker_last_heartbeat[_wid][0] + 30 >= mono_now:
                 pass # Worker is fine
             else:
-                on_heartbeat_failure(wid)
+                on_heartbeat_failure(_wid)
                 
 
     async def periodic_loop() -> None:
-        loop = asyncio.get_running_loop()
         while True:
             await loop.run_in_executor(None, handle_periodic_tasks)
             
@@ -78,10 +85,21 @@ async def dispatcher_loop(dispatcher_conns: dict[int, Connection],
         pending_transfer.clear()
         nonlocal game_logic_writer
         game_logic_writer = None
-        
+
 
     async def handle_logic_connection(reader: asyncio.StreamReader,
                                       writer: asyncio.StreamWriter) -> None:
+
+        def worker_writer(conn: Connection[Any, Any], w_queue: Queue):
+            while True:
+                content = w_queue.get()
+                conn.send_bytes(content)
+
+        for wid in dispatcher_conns.keys():
+            worker_exec[wid] = ThreadPoolExecutor()
+            worker_exec_q[wid] = ThreadsafeQueue()
+            loop.run_in_executor(worker_exec[wid], worker_writer, dispatcher_conns[wid], worker_exec_q[wid])
+
         # Listen to messages from game logic process
         nonlocal game_logic_writer
         game_logic_writer = writer
@@ -107,17 +125,17 @@ async def dispatcher_loop(dispatcher_conns: dict[int, Connection],
                     continue
                 if cmd_id == constants.GAMELOGIC_MSG_TO_CLIENT:
                     _payload = base64.b64decode(body)
-                    # So that we can just silently fail on partial write, we also inform the worker about the intended
-                    # length. The worker must always check the actual message against it, and discard if it was less.
+                    # Simply don't send the message if worker's send queue was full, and our own backup queue was too.
                     len_bytes = utils.u32(len(_payload))
                     worker_id = cid_to_worker_par[cid]
                     try:
+                        worker_exec_q[worker_id].put_nowait(utils.u8(constants.GAMELOGIC_MSG_TO_CLIENT) + cid_bytes +
+                                                            len_bytes + _payload)
+                    except QueueFull:
+                        pass
 
-                        dispatcher_conns[worker_id].send_bytes(
-                            utils.u8(constants.GAMELOGIC_MSG_TO_CLIENT) + cid_bytes + len_bytes + _payload)
-                    except BlockingIOError:
-                        logging.warning(f"[D] Worker pipe was or became full while we were sending to client {cid}")
-                    
+                    dispatcher_conns[worker_id].send_bytes(
+                        utils.u8(constants.GAMELOGIC_MSG_TO_CLIENT) + cid_bytes + len_bytes + _payload)
 
         except (ConnectionResetError, asyncio.CancelledError, EOFError):
             handle_game_logic_exit()
@@ -130,7 +148,6 @@ async def dispatcher_loop(dispatcher_conns: dict[int, Connection],
 
 
     async def read_from_conn(conn: Connection) -> bytes:
-        loop = asyncio.get_running_loop()
         ev = asyncio.Event()
         loop.add_reader(conn.fileno(), ev.set)
         try:
@@ -142,13 +159,13 @@ async def dispatcher_loop(dispatcher_conns: dict[int, Connection],
             
 
     async def conn_reader(worker_id: int, conn: Connection,
-                          q: asyncio.Queue) -> None:
+                          q_par: asyncio.Queue) -> None:
         while True:
             try:
                 data = await read_from_conn(conn)
-                await q.put(("worker", worker_id, data))
+                await q_par.put(("worker", worker_id, data))
             except (EOFError, ConnectionResetError, OSError):
-                await q.put(("worker_closed", worker_id, None))
+                await q_par.put(("worker_closed", worker_id, None))
                 with contextlib.suppress(Exception):
                     ctl.send(("worker_died", worker_id))
                 return
@@ -294,6 +311,15 @@ async def dispatcher_loop(dispatcher_conns: dict[int, Connection],
         server.close()
         with contextlib.suppress(Exception):
             await server.wait_closed()
+
+        for ex in worker_exec.values():
+            ex.shutdown(wait=True, cancel_futures=True)
+        for q in worker_exec_q.values():
+            while True:
+                try:
+                    q.get_nowait()
+                except ThreadsafeQueueEmpty:
+                    break
 
 async def _safe_drain(writer: StreamWriter) -> None:
     # noinspection broad-exception

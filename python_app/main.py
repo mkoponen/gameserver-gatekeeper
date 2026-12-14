@@ -1,7 +1,6 @@
 # type: ignore[unreachable-code]
 import contextlib
 import os
-from fcntl import fcntl, F_GETFL, F_SETFL
 # noinspection protected-member
 from multiprocessing.connection import Connection
 from typing import Any
@@ -86,10 +85,6 @@ if __name__ == "__main__":
         w_end: Connection[Any, Any]
         # noinspection bad-assignment
         d_end, w_end = multiprocessing.Pipe()
-        fd = d_end.fileno()
-        flags = fcntl(fd, F_GETFL)
-        # Program is only supported on systems that can do this
-        fcntl(fd, F_SETFL, flags | os.O_NONBLOCK)
         dispatcher_ends[i] = d_end
         worker_ends[i] = w_end
 
