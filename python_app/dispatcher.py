@@ -2,11 +2,10 @@ import asyncio
 from concurrent.futures import Executor
 from concurrent.futures.thread import ThreadPoolExecutor
 from multiprocessing import Queue
-from queue import Queue as ThreadsafeQueue
-from queue import Empty as ThreadsafeQueueEmpty
+from queue import Queue as ThreadsafeQueue, Empty as ThreadsafeQueueEmpty, Full as ThreadsafeQueueFull
 # noinspection protected-member
 from multiprocessing.connection import Connection
-from asyncio import StreamWriter, QueueFull
+from asyncio import StreamWriter
 import logging
 import logging.handlers
 import base64
@@ -72,15 +71,22 @@ async def dispatcher_loop(dispatcher_conns: dict[int, Connection],
     async def periodic_loop() -> None:
         while True:
             await loop.run_in_executor(None, handle_periodic_tasks)
+
+
+    def worker_writer(conn: Connection[Any, Any], w_queue: Queue):
+        while True:
+            content = w_queue.get()
+            if content is not None and type(content) == bytes:
+                conn.send_bytes(content)
             
 
     def handle_game_logic_exit():
         logging.warning(f"Game logic died, invalidating all cids")
         cid_to_worker_par.clear()
-        for worker in dispatcher_conns.values():
+        for wid, conn in dispatcher_conns.items():
             try:
-                worker.send_bytes(utils.u8(constants.WORKER_INVALIDATE_ALL_CIDS))
-            except BlockingIOError:
+                worker_exec_q[wid].put_nowait(constants.WORKER_INVALIDATE_ALL_CIDS)
+            except ThreadsafeQueueFull:
                 pass
         pending_transfer.clear()
         nonlocal game_logic_writer
@@ -90,14 +96,9 @@ async def dispatcher_loop(dispatcher_conns: dict[int, Connection],
     async def handle_logic_connection(reader: asyncio.StreamReader,
                                       writer: asyncio.StreamWriter) -> None:
 
-        def worker_writer(conn: Connection[Any, Any], w_queue: Queue):
-            while True:
-                content = w_queue.get()
-                conn.send_bytes(content)
-
         for wid in dispatcher_conns.keys():
             worker_exec[wid] = ThreadPoolExecutor()
-            worker_exec_q[wid] = ThreadsafeQueue()
+            worker_exec_q[wid] = ThreadsafeQueue(maxsize=100)
             loop.run_in_executor(worker_exec[wid], worker_writer, dispatcher_conns[wid], worker_exec_q[wid])
 
         # Listen to messages from game logic process
@@ -131,11 +132,8 @@ async def dispatcher_loop(dispatcher_conns: dict[int, Connection],
                     try:
                         worker_exec_q[worker_id].put_nowait(utils.u8(constants.GAMELOGIC_MSG_TO_CLIENT) + cid_bytes +
                                                             len_bytes + _payload)
-                    except QueueFull:
+                    except ThreadsafeQueueFull:
                         pass
-
-                    dispatcher_conns[worker_id].send_bytes(
-                        utils.u8(constants.GAMELOGIC_MSG_TO_CLIENT) + cid_bytes + len_bytes + _payload)
 
         except (ConnectionResetError, asyncio.CancelledError, EOFError):
             handle_game_logic_exit()
@@ -203,7 +201,6 @@ async def dispatcher_loop(dispatcher_conns: dict[int, Connection],
 
     def handle_worker(wid_par: int, payload_par: bytes) -> None:
         cmd_id = payload_par[0]
-        conn = dispatcher_conns[wid_par]
 
         if cmd_id == constants.DISPATCHER_CMD_HEARTBEAT:
             logging.debug(f"Heartbeat from worker {wid_par}")
@@ -215,15 +212,24 @@ async def dispatcher_loop(dispatcher_conns: dict[int, Connection],
             if owner is None:
                 # There was no previous owner, so we make this worker the owner.
                 cid_to_worker_par[cid] = wid_par
-                conn.send_bytes(utils.u8(constants.DISPATCHER_RESPONSE_OK_RENEW) + utils.u64(cid))
+                try:
+                    worker_exec_q[wid_par].put_nowait(utils.u8(constants.DISPATCHER_RESPONSE_OK_RENEW) + utils.u64(cid))
+                except ThreadsafeQueueFull:
+                    pass
             elif owner == wid_par:
                 # This worker was the correct owner
-                conn.send_bytes(utils.u8(constants.DISPATCHER_RESPONSE_OK_SAME) + utils.u64(cid))
+                try:
+                    worker_exec_q[wid_par].put_nowait(utils.u8(constants.DISPATCHER_RESPONSE_OK_SAME) + utils.u64(cid))
+                except ThreadsafeQueueFull:
+                    pass
             else:
                 # There was another owner, so the worker must transfer the cid to it.
                 if owner is not None:
-                    conn.send_bytes(
-                        utils.u8(constants.DISPATCHER_RESPONSE_OK_TRANSFER) + utils.u64(cid) + utils.u8(owner))
+                    try:
+                        worker_exec_q[wid_par].put_nowait(utils.u8(constants.DISPATCHER_RESPONSE_OK_TRANSFER) +
+                                                          utils.u64(cid) + utils.u8(owner))
+                    except ThreadsafeQueueFull:
+                        pass
 
         elif cmd_id == constants.DISPATCHER_CMD_STORECID:
             # Worker has created a new cid, and now we must store it.
@@ -237,16 +243,25 @@ async def dispatcher_loop(dispatcher_conns: dict[int, Connection],
             if cid_to_worker_par.get(cid) != holder:
                 # ownership moved under us; acceptor will time out or retry.
                 logging.warning(f"[D] CLAIMCID stale: {cid} not on worker {holder}")
-                conn.send_bytes(utils.u8(constants.DISPATCHER_RESPONSE_ABORT))
+                try:
+                    worker_exec_q[wid_par].put_nowait(utils.u8(constants.DISPATCHER_RESPONSE_ABORT))
+                except ThreadsafeQueueFull:
+                    pass
                 return
             pending_transfer[cid] = wid_par
             # forward to holder
             try:
-                dispatcher_conns[holder].send_bytes(
-                    utils.u8(constants.DISPATCHER_CMD_HANDOFF_REQUEST) + utils.u64(cid) + utils.u8(wid_par))
+                try:
+                    worker_exec_q[wid_par].put_nowait(utils.u8(constants.DISPATCHER_CMD_HANDOFF_REQUEST) +
+                                                      utils.u64(cid) + utils.u8(wid_par))
+                except ThreadsafeQueueFull:
+                    pass
             except (BrokenPipeError, OSError):
                 logging.warning(f"[D] CLAIMCID forward failed: holder {holder} is gone")
-                conn.send_bytes(utils.u8(constants.DISPATCHER_RESPONSE_ABORT))
+                try:
+                    worker_exec_q[wid_par].put_nowait(utils.u8(constants.DISPATCHER_RESPONSE_ABORT))
+                except ThreadsafeQueueFull:
+                    pass
                 return
 
         elif cmd_id == constants.DISPATCHER_CMD_HANDOFF_DONE:
@@ -257,8 +272,11 @@ async def dispatcher_loop(dispatcher_conns: dict[int, Connection],
                 logging.warning(f"[D] HANDOFF_DONE with no pending transfer for {cid}")
                 return
             cid_to_worker_par[cid] = acceptor
-            dispatcher_conns[acceptor].send_bytes(
-                utils.u8(constants.DISPATCHER_RESPONSE_TRANSFER_DONE) + utils.u64(cid))
+            try:
+                worker_exec_q[acceptor].put_nowait(utils.u8(constants.DISPATCHER_RESPONSE_TRANSFER_DONE) +
+                                                   utils.u64(cid))
+            except ThreadsafeQueueFull:
+                pass
 
         elif cmd_id in (constants.DISPATCHER_CMD_TOLOGIC, constants.DISPATCHER_CMD_INSTALL_STATE,
                         constants.DISPATCHER_CMD_CLIENT_DISCONNECT):
