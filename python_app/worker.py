@@ -172,14 +172,14 @@ async def serve_leankeeper(sock, ctx):
     writer = asyncio.StreamWriter(transport, proto, reader, loop)
     await handle_client(reader, writer, ctx)
 
-async def fail_if_slow(writer_par: StreamWriter, cid_par: int, ctx: WorkerContext) -> bool:
+async def fail_if_slow(writer_par: asyncio.StreamWriter, cid_par: int, ctx: WorkerContext) -> bool:
     if writer_par.transport.get_write_buffer_size() > writer_par.transport.get_write_buffer_limits()[1]:
         logging.warning(f"[W{ctx.worker_id}] client {cid_par} has write buffer over watermark. Drop.")
         ctx.drop_cid(cid_par)
-        writer_par.close()
-        await writer_par.wait_closed()
         ctx.conn.send_bytes(utils.u8(constants.DISPATCHER_CMD_CLIENT_DISCONNECT) + utils.u64(cid_par) +
                             utils.u32(0))
+        writer_par.transport.abort()
+
         return False
     return True
 
@@ -269,6 +269,7 @@ async def handle_client(reader: asyncio.StreamReader,
                         ctx: WorkerContext) -> None:
     # Something is coming from the front-end
     cid: int | None = None
+    writer.transport.set_write_buffer_limits(high=ctx.msg_len_limit*3)
 
     def parse_requested_cid(request_line: str) -> int | None:
         from urllib.parse import parse_qs, urlparse

@@ -61,6 +61,7 @@ def get_reserved_core_ids() -> set[int]:
 
 
 if __name__ == "__main__":
+    multiprocessing.set_start_method("spawn")
     # So that different processes can share a logger, we do it the standard way using a queue
     main_log_queue = multiprocessing.Queue(-1)
     # Logger has a feature exactly for this purpose, we're just going through the boilerplate
@@ -165,10 +166,10 @@ if __name__ == "__main__":
                                                       args=(wid, RAW_EXTRANET_ADDR, config.PUBLIC_PORT, w_end,
                                                             main_log_queue))
                 new_process.start()
-                d_end.close()
-                w_end.close()
                 procs[wid] = new_process
                 ctl_parent.send((constants.MAIN_NEW_CONN, wid, d_end))
+                d_end.close()
+                w_end.close()
             elif msg[0] == constants.MAIN_SHUTDOWN:
                 # Dispatcher tells us to shut the entire system down, so we exit the loop
                 break
