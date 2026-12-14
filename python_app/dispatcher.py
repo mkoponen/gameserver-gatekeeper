@@ -11,10 +11,9 @@ import logging.handlers
 import base64
 import contextlib
 from time import monotonic
-from typing import Any, Coroutine, Callable
+from typing import Any
 from os import unlink
 from time import sleep as blocking_sleep
-from dataclasses import dataclass, field
 
 import utils
 import constants
@@ -23,22 +22,7 @@ import config
 class DispatcherTimeout(Exception):
     pass
 
-@dataclass
-class TaskInfo:
-    task: asyncio.Task[Any]
-    func: Callable[..., Coroutine[Any, Any, Any]]
-    args: tuple[Any, ...] = ()
-    kwargs: dict[str, Any] = field(default_factory=dict)
-
 UDS_PATH = utils.pick_temp_dir() + "/" + config.LOGIC_SOCK_RELATIVE_DIR
-
-def create_tracked_task(
-    func: Callable[..., Coroutine[Any, Any, Any]],
-    *args: Any,
-    **kwargs: Any
-) -> TaskInfo:
-    task = asyncio.create_task(func(*args, **kwargs))
-    return TaskInfo(task=task, func=func, args=args, kwargs=kwargs)
 
 # ---------------------------------------------------------------------------
 # Dispatcher
@@ -67,9 +51,8 @@ async def dispatcher_loop(dispatcher_conns: dict[int, Connection],
                     worker_exec_q[wid].get_nowait()
                 except ThreadsafeQueueEmpty:
                     break
-        for ti in conn_tasks:
-            if ti.args[0] == wid:
-                ti.task.cancel()
+        if wid in conn_tasks:
+            conn_tasks[wid].cancel()
         ctl.send((constants.MAIN_RESTART_WORKER, wid))
 
 
@@ -80,8 +63,9 @@ async def dispatcher_loop(dispatcher_conns: dict[int, Connection],
             if _msg[0] == constants.MAIN_NEW_CONN:
                 _, __wid, new_conn = _msg
                 dispatcher_conns[__wid] = new_conn
-                _my_task = create_tracked_task(conn_reader, __wid, new_conn, queue)
-                conn_tasks.append(_my_task)
+                if __wid in conn_tasks:
+                    conn_tasks[__wid].cancel()
+                conn_tasks[__wid] = asyncio.create_task(conn_reader(__wid, new_conn, queue))
             elif _msg[0] == constants.MAIN_SHUTDOWN:
                 # Main tells us to shut down. We exit the loop.
                 break
@@ -210,11 +194,12 @@ async def dispatcher_loop(dispatcher_conns: dict[int, Connection],
 
     queue: asyncio.Queue = asyncio.Queue()
     # Create reader tasks for all workers
-    conn_tasks: list[TaskInfo] = []
+    conn_tasks = {}
 
     for _wid, conn in dispatcher_conns.items():
-        my_task = create_tracked_task(conn_reader, _wid, conn, queue)
-        conn_tasks.append(my_task)
+        if _wid in conn_tasks:
+            conn_tasks[_wid].cancel()
+        conn_tasks[_wid] = asyncio.create_task(conn_reader(_wid, conn, queue))
 
     # Set, because we add done-callbacks that discard the task.
     logic_tasks: set[asyncio.Task] = set()
@@ -356,15 +341,13 @@ async def dispatcher_loop(dispatcher_conns: dict[int, Connection],
     finally:
 
         # -- cleanup after exception --
-        tasks_tmp = []
-        for t in conn_tasks:
-            t.task.cancel()
-            tasks_tmp.append(t.task)
+        for t in conn_tasks.values():
+            t.cancel()
         for t in list(logic_tasks):
             t.cancel()
         ctl_task.cancel()
         periodic_task.cancel()
-        await asyncio.gather(*tasks_tmp, *logic_tasks, periodic_task, return_exceptions=True)
+        await asyncio.gather(*conn_tasks.values(), *logic_tasks, periodic_task, return_exceptions=True)
         server.close()
         with contextlib.suppress(Exception):
             await server.wait_closed()
