@@ -421,7 +421,6 @@ async def handle_client(reader: asyncio.StreamReader,
             await writer.wait_closed()
 
 async def handle_periodic_tasks(ctx: WorkerContext) -> None:
-
     while True:
         ts_now = int(datetime.today().timestamp())
 
