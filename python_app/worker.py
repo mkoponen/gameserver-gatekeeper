@@ -1,3 +1,4 @@
+from codecs import StreamWriter
 from pathlib import Path
 
 import utils
@@ -170,6 +171,17 @@ async def serve_leankeeper(sock, ctx):
     transport, _ = await loop.connect_accepted_socket(lambda: proto, sock)
     writer = asyncio.StreamWriter(transport, proto, reader, loop)
     await handle_client(reader, writer, ctx)
+
+async def fail_if_slow(writer_par: StreamWriter, cid_par: int, ctx: WorkerContext) -> bool:
+    if writer_par.transport.get_write_buffer_size() > writer_par.transport.get_write_buffer_limits()[1]:
+        logging.warning(f"[W{ctx.worker_id}] client {cid_par} has write buffer over watermark. Drop.")
+        ctx.drop_cid(cid_par)
+        writer_par.close()
+        await writer_par.wait_closed()
+        ctx.conn.send_bytes(utils.u8(constants.DISPATCHER_CMD_CLIENT_DISCONNECT) + utils.u64(cid_par) +
+                            utils.u32(0))
+        return False
+    return True
 
 # -- These two functions are standard boilerplate websocket stuff --
 
@@ -352,23 +364,18 @@ async def handle_client(reader: asyncio.StreamReader,
 
             ctx.install_writer(cid, writer)
 
-            try:
-                async with asyncio.timeout(5):
-                    # -- Standard websocket stuff --
+            # -- Standard websocket stuff --
 
-                    response = (
-                        "HTTP/1.1 101 Switching Protocols\r\n"
-                        "Upgrade: websocket\r\n"
-                        "Connection: Upgrade\r\n"
-                        f"Sec-WebSocket-Accept: {accept_key}\r\n\r\n"
-                    )
-                    writer.write(response.encode("utf-8"))
-                    await writer.drain()
-                    writer.write(build_ws_frame_from_bytes(
-                        f"CID|{cid}|{status}".encode("utf-8")))
-                    await writer.drain()
-            except TimeoutError:
-                raise ClientTimeout(f"Client {cid} write timeouted")
+            response = (
+                "HTTP/1.1 101 Switching Protocols\r\n"
+                "Upgrade: websocket\r\n"
+                "Connection: Upgrade\r\n"
+                f"Sec-WebSocket-Accept: {accept_key}\r\n\r\n"
+                )
+            writer.write(response.encode("utf-8"))
+            writer.write(build_ws_frame_from_bytes(f"CID|{cid}|{status}".encode("utf-8")))
+            if not await fail_if_slow(writer, cid, ctx):
+                return None
 
             logging.info(f"[W{ctx.worker_id}] conn {status} cid={cid}")
 
@@ -446,36 +453,6 @@ async def handle_periodic_tasks(ctx: WorkerContext) -> None:
 async def handle_worker_conn(ctx: WorkerContext) -> None:
     loop = asyncio.get_running_loop()
 
-    def verify_full_recv(cmd_id_par: int, rest: bytes) -> bool:
-        if cmd_id_par == constants.DISPATCHER_CMD_HANDOFF_REQUEST:
-            # 8
-            if len(rest) < 8:
-                return False
-            else:
-                return True
-        elif cmd_id == constants.GAMELOGIC_MSG_TO_CLIENT:
-
-            if len(rest) < 12:
-                return False
-            else:
-                msg_len = int.from_bytes(rest[8:12], "big", signed=False)
-                if len(rest[12:]) < msg_len:
-                    logging.warning(f"[W{ctx.worker_id}] received a partial message to client. Discard.")
-                    print(repr(rest))
-                    return False
-                return True
-        elif cmd_id == constants.WORKER_INVALIDATE_ALL_CIDS:
-            return True
-        elif cmd_id == constants.DISPATCHER_CMD_HANDOFF_REQUEST:
-            if len(rest) < 8:
-                return False
-            else:
-                return True
-        elif cmd_id >= 0x80:
-            return True
-        else:
-            return False
-
     def blocking_recv() -> bytes:
         return ctx.conn.recv_bytes()
 
@@ -505,26 +482,16 @@ async def handle_worker_conn(ctx: WorkerContext) -> None:
                 ctx.conn.send_bytes(utils.u8(constants.DISPATCHER_CMD_HANDOFF_DONE) + utils.u64(cid))
 
             elif cmd_id == constants.GAMELOGIC_MSG_TO_CLIENT:
-                if not verify_full_recv(cmd_id, data[1:]):
-                    continue
+
                 cid = int.from_bytes(data[1:9], "big")
-                # The 4 bytes between these indexes were the length, which verify checked above.
-                payload = data[13:]
+                payload = data[9:]
                 writer = ctx.client_writers.get(cid)
                 if writer is None:
                     # handshake not done yet (or transfer in progress)
                     ctx.deferred_logic.setdefault(cid, []).append(payload)
                     continue
-                try:
-                    async with asyncio.timeout(5):
-                        with contextlib.suppress(Exception):
-                            writer.write(build_ws_frame_from_bytes(payload))
-                            await writer.drain()
-                except asyncio.TimeoutError:
-                    logging.warning(f"[W{ctx.worker_id}] client {cid} write timed out")
-                    ctx.drop_cid(cid)
-                    writer.close()
-                    await writer.wait_closed()
+                writer.write(build_ws_frame_from_bytes(payload))
+                await fail_if_slow(writer, cid, ctx)
 
             elif cmd_id == constants.WORKER_INVALIDATE_ALL_CIDS:
                 logging.info("Invalidating all cids")

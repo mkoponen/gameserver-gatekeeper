@@ -50,12 +50,13 @@ async def dispatcher_loop(dispatcher_conns: dict[int, Connection],
                     conn_par.send_bytes(content)
                 elif content is None:
                     return
-            except BrokenPipeError:
+            except BrokenPipeError, OSError:
                 return
 
     for wid in dispatcher_conns.keys():
         worker_exec[wid] = ThreadPoolExecutor(max_workers=1)
         worker_exec_q[wid] = ThreadsafeQueue(maxsize=100)
+        worker_last_heartbeat[wid] = (monotonic(), False)
         loop.run_in_executor(worker_exec[wid], worker_writer, dispatcher_conns[wid], worker_exec_q[wid])
 
     def restart_worker(wid_par: int):
@@ -77,6 +78,7 @@ async def dispatcher_loop(dispatcher_conns: dict[int, Connection],
             # This loop listens to messages from the control pipe. Executor is more reliable on FreeBSD.
             _msg = await loop.run_in_executor(None, ctl.recv)
             if _msg[0] == constants.MAIN_NEW_CONN:
+                worker_last_heartbeat[wid] = (monotonic(), False)
                 _, __wid, new_conn = _msg
                 dispatcher_conns[__wid] = new_conn
                 if __wid in conn_tasks:
@@ -146,12 +148,10 @@ async def dispatcher_loop(dispatcher_conns: dict[int, Connection],
                     continue
                 if cmd_id == constants.GAMELOGIC_MSG_TO_CLIENT:
                     _payload = base64.b64decode(body)
-                    # Simply don't send the message if worker's send queue was full, and our own backup queue was too.
-                    len_bytes = utils.u32(len(_payload))
                     worker_id = cid_to_worker_par[cid]
                     try:
                         worker_exec_q[worker_id].put_nowait(utils.u8(constants.GAMELOGIC_MSG_TO_CLIENT) + cid_bytes +
-                                                            len_bytes + _payload)
+                                                            _payload)
                     except ThreadsafeQueueFull:
                         pass
 
@@ -165,31 +165,45 @@ async def dispatcher_loop(dispatcher_conns: dict[int, Connection],
                 await writer.wait_closed()
 
 
-    async def read_from_conn(conn_par: Connection) -> bytes:
+    async def read_from_conn(conn_par: Connection) -> bytes | None:
         ev = asyncio.Event()
         loop.add_reader(conn_par.fileno(), ev.set)
         try:
             if not conn_par.poll():
                 await ev.wait()
             return conn_par.recv_bytes()
+        except EOFError, OSError:
+            return None
+        except Exception as e:
+            print(repr(e))
+            return None
         finally:
             loop.remove_reader(conn_par.fileno())
             
 
     async def conn_reader(worker_id: int, conn_par: Connection,
                           q_par: asyncio.Queue) -> None:
+        async def do_cleanup():
+            await q_par.put((constants.DISPATCHER_Q_WORKER_CLOSED, worker_id, None))
+            with contextlib.suppress(Exception):
+                ctl.send((constants.MAIN_WORKER_DIED, worker_id))
+
         while True:
             try:
                 data = await read_from_conn(conn_par)
+                if data is None:
+                    print("n")
+                    await do_cleanup()
+                    return
                 await q_par.put((constants.DISPATCHER_Q_WORKER_EVENT, worker_id, data))
             except (EOFError, ConnectionResetError, OSError):
-                await q_par.put((constants.DISPATCHER_Q_WORKER_CLOSED, worker_id, None))
-                with contextlib.suppress(Exception):
-                    ctl.send((constants.MAIN_WORKER_DIED, worker_id))
+                print("n2")
+                await do_cleanup()
                 return
             except asyncio.CancelledError:
                 logging.info("In dispatcher, read_from_conn task was cancelled")
                 raise
+
 
     queue: asyncio.Queue = asyncio.Queue()
     # Create reader tasks for all workers
@@ -222,7 +236,7 @@ async def dispatcher_loop(dispatcher_conns: dict[int, Connection],
         else:
             logging.critical(f"Worker {wid_par} has not sent heartbeat in time")
             worker_last_heartbeat.pop(wid_par)
-            restart_worker(wid_par)
+            loop.call_soon_threadsafe(restart_worker, wid_par)
 
     def handle_worker(wid_par: int, payload_par: bytes) -> None:
         cmd_id = payload_par[0]

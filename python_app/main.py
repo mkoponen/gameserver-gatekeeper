@@ -3,7 +3,6 @@ import contextlib
 import os
 # noinspection protected-member
 from multiprocessing.connection import Connection
-from time import sleep
 from typing import Any
 import logging.handlers
 import multiprocessing
@@ -113,6 +112,8 @@ if __name__ == "__main__":
                 target=worker.start_worker_process,
                 args=(i, RAW_EXTRANET_ADDR, config.PUBLIC_PORT, worker_ends[i], main_log_queue))
             p.start(); procs[i] = p
+            worker_ends[i].close()
+            dispatcher_ends[i].close()
 
         # Now we enter the loop of the main process where we remain until shutdown
         while True:
@@ -126,9 +127,12 @@ if __name__ == "__main__":
             if msg[0] == constants.MAIN_WORKER_DIED:
                 # -- But we are responsible for the cleanup --
                 wid = msg[1]
+                logging.error(f"[main] worker {wid} died.")
                 # reap the dead worker (it has already exited)
                 old = procs[wid]
-                old.join(timeout=2.0)
+                dispatcher_ends[wid].close()
+                worker_ends[wid].close()
+                old.join(timeout=0.5)
                 with contextlib.suppress(ValueError):
                     old.close()
 
@@ -143,23 +147,26 @@ if __name__ == "__main__":
                                                       args=(wid, RAW_EXTRANET_ADDR, config.PUBLIC_PORT, w_end,
                                                             main_log_queue))
                 new_process.start()
+                d_end.close()
+                worker_ends[wid].close()
                 procs[wid] = new_process
             elif msg[0] == constants.MAIN_RESTART_WORKER:
                 wid = msg[1]
                 dispatcher_ends[wid].close()
                 worker_ends[wid].close()
                 procs[wid].kill()
+                procs[wid].join(timeout=0.5)
                 # noinspection bad-assignment
                 d_end, w_end = multiprocessing.Pipe()
                 dispatcher_ends[wid] = d_end
                 worker_ends[wid] = w_end
 
-                sleep(1.0)
-
                 new_process = multiprocessing.Process(target=worker.start_worker_process,
                                                       args=(wid, RAW_EXTRANET_ADDR, config.PUBLIC_PORT, w_end,
                                                             main_log_queue))
                 new_process.start()
+                d_end.close()
+                w_end.close()
                 procs[wid] = new_process
                 ctl_parent.send((constants.MAIN_NEW_CONN, wid, d_end))
             elif msg[0] == constants.MAIN_SHUTDOWN:
