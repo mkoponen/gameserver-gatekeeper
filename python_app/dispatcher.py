@@ -42,18 +42,34 @@ async def dispatcher_loop(dispatcher_conns: dict[int, Connection],
     worker_exec_q: dict[int, ThreadsafeQueue] = {}
     loop = asyncio.get_running_loop()
 
-    def restart_worker(wid: int):
-        if wid in worker_exec:
-            worker_exec[wid].shutdown(wait=True, cancel_futures=True)
+    def worker_writer(conn_par: Connection[Any, Any], w_queue: Queue):
+        while True:
+            try:
+                content = w_queue.get()
+                if content is not None and type(content) == bytes:
+                    conn_par.send_bytes(content)
+                elif content is None:
+                    return
+            except BrokenPipeError:
+                return
+
+    for wid in dispatcher_conns.keys():
+        worker_exec[wid] = ThreadPoolExecutor(max_workers=1)
+        worker_exec_q[wid] = ThreadsafeQueue(maxsize=100)
+        loop.run_in_executor(worker_exec[wid], worker_writer, dispatcher_conns[wid], worker_exec_q[wid])
+
+    def restart_worker(wid_par: int):
+        if wid_par in worker_exec:
+            worker_exec[wid_par].shutdown(wait=True, cancel_futures=True)
 
             while True:
                 try:
-                    worker_exec_q[wid].get_nowait()
+                    worker_exec_q[wid_par].get_nowait()
                 except ThreadsafeQueueEmpty:
                     break
-        if wid in conn_tasks:
-            conn_tasks[wid].cancel()
-        ctl.send((constants.MAIN_RESTART_WORKER, wid))
+        if wid_par in conn_tasks:
+            conn_tasks[wid_par].cancel()
+        ctl.send((constants.MAIN_RESTART_WORKER, wid_par))
 
 
     async def ctl_reader() -> None:
@@ -85,29 +101,17 @@ async def dispatcher_loop(dispatcher_conns: dict[int, Connection],
     async def periodic_loop() -> None:
         while True:
             await loop.run_in_executor(None, handle_periodic_tasks)
-
-
-    def worker_writer(conn_par: Connection[Any, Any], w_queue: Queue):
-        while True:
-            try:
-                content = w_queue.get()
-                if content is not None and type(content) == bytes:
-                    conn_par.send_bytes(content)
-                elif content is None:
-                    return
-            except BrokenPipeError:
-                return
             
 
     def handle_game_logic_exit():
         logging.warning(f"Game logic died, invalidating all cids")
         cid_to_worker_par.clear()
-        for wid in dispatcher_conns:
+        for __wid in dispatcher_conns:
             try:
-                worker_exec_q[wid].put_nowait(utils.u8(constants.WORKER_INVALIDATE_ALL_CIDS))
+                worker_exec_q[__wid].put_nowait(utils.u8(constants.WORKER_INVALIDATE_ALL_CIDS))
             except ThreadsafeQueueFull:
                 with contextlib.suppress(Exception):
-                    restart_worker(wid)
+                    restart_worker(__wid)
 
         pending_transfer.clear()
         nonlocal game_logic_writer
@@ -116,11 +120,6 @@ async def dispatcher_loop(dispatcher_conns: dict[int, Connection],
 
     async def handle_logic_connection(reader: asyncio.StreamReader,
                                       writer: asyncio.StreamWriter) -> None:
-
-        for wid in dispatcher_conns.keys():
-            worker_exec[wid] = ThreadPoolExecutor(max_workers=1)
-            worker_exec_q[wid] = ThreadsafeQueue(maxsize=100)
-            loop.run_in_executor(worker_exec[wid], worker_writer, dispatcher_conns[wid], worker_exec_q[wid])
 
         # Listen to messages from game logic process
         nonlocal game_logic_writer
@@ -216,14 +215,14 @@ async def dispatcher_loop(dispatcher_conns: dict[int, Connection],
         unlink(UDS_PATH)
     server = await asyncio.start_unix_server(on_logic, path=UDS_PATH)
 
-    def on_heartbeat_failure(wid: int) -> None:
+    def on_heartbeat_failure(wid_par: int) -> None:
         # The True-value in index 1 of the tuple means that we have already logged this
-        if wid not in worker_last_heartbeat or worker_last_heartbeat[wid][1] is True:
+        if wid_par not in worker_last_heartbeat or worker_last_heartbeat[wid_par][1] is True:
             pass
         else:
-            logging.critical(f"Worker {wid} has not sent heartbeat in time")
-            worker_last_heartbeat.pop(wid)
-            restart_worker(wid)
+            logging.critical(f"Worker {wid_par} has not sent heartbeat in time")
+            worker_last_heartbeat.pop(wid_par)
+            restart_worker(wid_par)
 
     def handle_worker(wid_par: int, payload_par: bytes) -> None:
         cmd_id = payload_par[0]
