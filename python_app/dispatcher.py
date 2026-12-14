@@ -71,7 +71,10 @@ async def dispatcher_loop(dispatcher_conns: dict[int, Connection],
         logging.warning(f"Game logic died, invalidating all cids")
         cid_to_worker_par.clear()
         for worker in dispatcher_conns.values():
-            worker.send_bytes(utils.u8(constants.WORKER_INVALIDATE_ALL_CIDS))
+            try:
+                worker.send_bytes(utils.u8(constants.WORKER_INVALIDATE_ALL_CIDS))
+            except BlockingIOError:
+                pass
         pending_transfer.clear()
         nonlocal game_logic_writer
         game_logic_writer = None
@@ -104,9 +107,16 @@ async def dispatcher_loop(dispatcher_conns: dict[int, Connection],
                     continue
                 if cmd_id == constants.GAMELOGIC_MSG_TO_CLIENT:
                     _payload = base64.b64decode(body)
+                    # So that we can just silently fail on partial write, we also inform the worker about the intended
+                    # length. The worker must always check the actual message against it, and discard if it was less.
+                    len_bytes = utils.u32(len(_payload))
                     worker_id = cid_to_worker_par[cid]
-                    dispatcher_conns[worker_id].send_bytes(
-                        utils.u8(constants.GAMELOGIC_MSG_TO_CLIENT) + cid_bytes + _payload)
+                    try:
+
+                        dispatcher_conns[worker_id].send_bytes(
+                            utils.u8(constants.GAMELOGIC_MSG_TO_CLIENT) + cid_bytes + len_bytes + _payload)
+                    except BlockingIOError:
+                        logging.warning(f"[D] Worker pipe was or became full while we were sending to client {cid}")
                     
 
         except (ConnectionResetError, asyncio.CancelledError, EOFError):
