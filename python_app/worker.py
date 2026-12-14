@@ -462,9 +462,11 @@ async def handle_periodic_tasks(ctx: WorkerContext) -> None:
         else:
             logging.warning(f"[W{ctx.worker_id}] skip heartbeat because system too slow")
 
-        for cid in ctx.deferred_logic.keys():
-            # We can't remove items in a for-loop, so we have to make a new list with comprehension.
-            ctx.deferred_logic[cid] = [entry for entry in ctx.deferred_logic[cid] if entry[1]+20 > t0]
+        ctx.deferred_logic = {
+            cid: kept
+            for cid, entries in ctx.deferred_logic.items()
+            if (kept := [e for e in entries if e[1] + 20 > t0])
+        }
 
         await asyncio.sleep(5)
 

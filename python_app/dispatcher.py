@@ -38,7 +38,7 @@ async def dispatcher_loop(dispatcher_conns: dict[int, Connection],
     worker_exec: dict[int, Executor] = {}
     worker_exec_q: dict[int, ThreadsafeQueue] = {}
     loop = asyncio.get_running_loop()
-    slower_noncritical_fail: bool = False
+    slower_fail_until: float = 0
 
     def send_to_worker(wid_par: int, msg: bytes) -> bool:
         _q = worker_exec_q.get(wid_par)
@@ -197,7 +197,8 @@ async def dispatcher_loop(dispatcher_conns: dict[int, Connection],
 
     async def conn_reader(worker_id: int, conn_par: Connection,
                           q_par: asyncio.Queue) -> None:
-        nonlocal slower_noncritical_fail
+        # We slow down the errors for 30 minutes, then get back to normal.
+        nonlocal slower_fail_until
         consequtive_noncritical_fail: int = 0
         async def do_cleanup():
             await q_par.put((constants.DISPATCHER_Q_WORKER_CLOSED, worker_id, None))
@@ -213,7 +214,7 @@ async def dispatcher_loop(dispatcher_conns: dict[int, Connection],
                 elif data == b"":
                     if consequtive_noncritical_fail < 10:
                         if consequtive_noncritical_fail > 0:
-                            if slower_noncritical_fail:
+                            if slower_fail_until > monotonic():
                                 await asyncio.sleep(2)
                             else:
                                 await asyncio.sleep(0.01)
@@ -221,7 +222,8 @@ async def dispatcher_loop(dispatcher_conns: dict[int, Connection],
                     else:
                         with contextlib.suppress(Exception):
                             restart_worker(worker_id)
-                            slower_noncritical_fail = True
+
+                            slower_fail_until = monotonic() + 30*60
                             await asyncio.sleep(0.01)
                         consequtive_noncritical_fail = 0
                     continue
@@ -234,7 +236,6 @@ async def dispatcher_loop(dispatcher_conns: dict[int, Connection],
             except asyncio.CancelledError:
                 logging.info("In dispatcher, read_from_conn task was cancelled")
                 raise
-
 
     queue: asyncio.Queue = asyncio.Queue()
     # Create reader tasks for all workers
