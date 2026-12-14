@@ -8,3 +8,32 @@ The leankeeper binary is the extranet-facing component, and it handles the kinds
 Connect the game logic component to the path denoted by LOGIC_SOCK_RELATIVE_DIR in config. It is placed on /var/run if your user has the rights for it, or /tmp if not.
 
 The project is designed so that DDoS attacks against the game server don't take out your entire physical server that may be doing more important things at the same time. It is not an absolute guarantee that the game experience itself cannot be interfered with while the attack lasts. It aims to avoid the collateral damage.
+
+The structure of the architecture is as follows:
+
+## Architecture
+```mermaid
+flowchart LR
+    client([extranet client])
+    subgraph host[game server host]
+        lk["leankeeper (C)"]
+        w["worker ×N (Python)"]
+        d["dispatcher (Python)"]
+        main["main / supervisor"]
+        log["logger"]
+        hf[("handoff files")]
+    end
+    logic(["game logic (yours)"])
+
+    client -->|tcp_public| lk
+    lk -->|lk_chan · SCM_RIGHTS| w
+    w -->|wk_pipe up| d
+    d -->|wk_pipe down| w
+    d ---|logic_sock| logic
+    main -->|ctl_pipe| d
+    main -.->|spawn + fds| w
+    w -.->|log_queue| log
+    d -.->|log_queue| log
+    w -.->|handoff_file| hf
+    hf -.-> w
+```
