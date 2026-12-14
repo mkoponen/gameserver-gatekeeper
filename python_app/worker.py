@@ -1,4 +1,3 @@
-from codecs import StreamWriter
 from pathlib import Path
 
 import utils
@@ -98,7 +97,7 @@ async def read_handoff(cid: int, dir_par: str, timeout: float = 2.0) -> bytes | 
             with open(handoff_path, "rb") as f:
                 blob = f.read()
             with contextlib.suppress(FileNotFoundError):
-                unlink(dir_par)
+                unlink(handoff_path)
             return decode_handoff(blob)
         except FileNotFoundError:
             if monotonic() >= deadline:
@@ -174,12 +173,11 @@ async def serve_leankeeper(sock, ctx):
 
 async def fail_if_slow(writer_par: asyncio.StreamWriter, cid_par: int, ctx: WorkerContext) -> bool:
     if writer_par.transport.get_write_buffer_size() > writer_par.transport.get_write_buffer_limits()[1]:
+        writer_par.transport.abort()
         logging.warning(f"[W{ctx.worker_id}] client {cid_par} has write buffer over watermark. Drop.")
         ctx.drop_cid(cid_par)
         ctx.conn.send_bytes(utils.u8(constants.DISPATCHER_CMD_CLIENT_DISCONNECT) + utils.u64(cid_par) +
                             utils.u32(0))
-        writer_par.transport.abort()
-
         return False
     return True
 
@@ -388,10 +386,12 @@ async def handle_client(reader: asyncio.StreamReader,
 
                 if frame is None:
                     # Some kind of an error. Quit handling this client.
+                    ctx.drop_cid(cid)
                     break
                 # Opcodes are defined by the websocket protocol, not us.
                 opcode, body = frame
                 if opcode == 8:
+                    ctx.drop_cid(cid)
                     break
                 if opcode not in (1, 2):
                     continue
@@ -409,9 +409,6 @@ async def handle_client(reader: asyncio.StreamReader,
 
         except DispatcherTimeout as e:
             logging.info(f"[W{ctx.worker_id}] handshake aborted: {e!r}")
-            return None
-        except ClientTimeout as e:
-            logging.info(f"[W{ctx.worker_id}] {e!r}")
             return None
         except (asyncio.IncompleteReadError, ConnectionResetError, EOFError) as e:
             logging.info(f"[W{ctx.worker_id}] client disconnected: {e!r}")
@@ -496,7 +493,9 @@ async def handle_worker_conn(ctx: WorkerContext) -> None:
 
             elif cmd_id == constants.WORKER_INVALIDATE_ALL_CIDS:
                 logging.info("Invalidating all cids")
-                for cid in list(ctx.client_readers.keys()):
+                # Because we're modifying the dict, must copy to list
+                for cid in list(ctx.client_writers.keys()):
+                    ctx.client_writers[cid].transport.abort()
                     ctx.drop_cid(cid)
 
             elif cmd_id >= 0x80:
