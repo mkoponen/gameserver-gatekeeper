@@ -106,17 +106,17 @@ def u64(x: int) -> bytes: return int(x).to_bytes(8, "big", signed=False)
 def to_logic_cmd_id(internal_cmd: int) -> int:
     return constants.INTERNAL_TO_PROTO[internal_cmd]
 
-def pick_temp_dir() -> str:
+def pick_temp_dir(proc_index: int) -> str:
     for base in ("/var/run", "/tmp"):
         candidate = path.join(base, "game_engine")
         try:
             makedirs(candidate, exist_ok=True)
-            test = path.join(candidate, ".wtest")
+            test = path.join(candidate, f".wtest{proc_index}")
             with open(test, "w") as f:
                 f.write("x")
             unlink(test)
             return candidate
-        except OSError:
+        except OSError as e:
             continue
     raise RuntimeError("No writable temp directory")
 

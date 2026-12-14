@@ -22,7 +22,6 @@ from dispatcher import DispatcherTimeout
 import config
 
 # Prefers /var/run if it can be written to, defaults to /tmp if not.
-_HANDOFF_DIR = utils.pick_temp_dir()
 # Socket to leankeeper
 _LEANKEEPER_SOCK = "/tmp/game_front.sock"
 # Only connect to extranet through leankeeper
@@ -48,12 +47,12 @@ class HandoffTransport:
     transfer mid-frame. v1 trivially satisfies this because the new
     connection starts at byte zero."""
     @staticmethod
-    async def send_state(cid: int, state: bytes) -> None:
-        write_handoff(cid, _HANDOFF_DIR, state)
+    async def send_state(cid: int, state: bytes, ctx: WorkerContext) -> None:
+        write_handoff(cid, ctx.handoff_dir, state)
 
     @staticmethod
-    async def recv_state(cid: int, timeout: float = 2.0) -> bytes | None:
-        return await read_handoff(cid, _HANDOFF_DIR, timeout)
+    async def recv_state(cid: int, ctx: WorkerContext, timeout: float = 2.0,) -> bytes | None:
+        return await read_handoff(cid, ctx.handoff_dir, timeout)
 
     @staticmethod
     async def send_live_connection(cid: int, snap: HandoffSnapshot) -> None:
@@ -123,6 +122,7 @@ class WorkerContext:
         # Cids that have been transferred, and hence we can't generate the same cid as new.
         self.retired_cids: dict[int, int] = {}
         self.msg_len_limit = 65535
+        self.handoff_dir = utils.pick_temp_dir(worker_id)
 
     def alloc_cid(self) -> int:
         worker_byte = self.worker_id & 0xFF
@@ -278,7 +278,8 @@ async def handle_client(reader: asyncio.StreamReader,
         try:
             # Split by space, because the final get-parameter would come with some other stuff,
             # separated by a space
-            return int(vals[0].split(" ", 1)[0])
+            v = int(vals[0].split(" ", 1)[0])
+            return v if 0 <= v <= 0xFFFF_FFFF_FFFF_FFFF else None
         except (ValueError, TypeError):
             return None
 
@@ -319,7 +320,11 @@ async def handle_client(reader: asyncio.StreamReader,
                     cid = int.from_bytes(reply[1:9], "big")
                     status = "RESUME"
                 elif op == constants.DISPATCHER_RESPONSE_OK_RENEW:
-                    cid = int.from_bytes(reply[1:9], "big")
+                    cid = ctx.alloc_cid()
+                    if cid is None:
+                        logging.error(f"[W%d] cannot allocate a new cid.")
+                        return None
+                    ctx.conn.send_bytes(utils.u8(constants.DISPATCHER_CMD_STORECID) + utils.u64(cid))
                     status = "NEW"
                 elif op == constants.DISPATCHER_RESPONSE_OK_TRANSFER:
                     cid = int.from_bytes(reply[1:9], "big")
@@ -333,7 +338,7 @@ async def handle_client(reader: asyncio.StreamReader,
                     if claim_reply[0] != constants.DISPATCHER_RESPONSE_TRANSFER_DONE:
                         logging.info(f"[W{ctx.worker_id}] transfer aborted for {requested_cid}")
                         return None
-                    blob = await HandoffTransport.recv_state(requested_cid)
+                    blob = await HandoffTransport.recv_state(requested_cid, ctx)
                     if blob is None:
                         logging.warning(f"[W{ctx.worker_id}] handoff file missing for {requested_cid}")
                         return None
@@ -387,11 +392,15 @@ async def handle_client(reader: asyncio.StreamReader,
                 if frame is None:
                     # Some kind of an error. Quit handling this client.
                     ctx.drop_cid(cid)
+                    ctx.conn.send_bytes(utils.u8(constants.DISPATCHER_CMD_CLIENT_DISCONNECT) + utils.u64(cid) +
+                                        utils.u32(0))
                     break
                 # Opcodes are defined by the websocket protocol, not us.
                 opcode, body = frame
                 if opcode == 8:
                     ctx.drop_cid(cid)
+                    ctx.conn.send_bytes(utils.u8(constants.DISPATCHER_CMD_CLIENT_DISCONNECT) + utils.u64(cid) +
+                                        utils.u32(0))
                     break
                 if opcode not in (1, 2):
                     continue
@@ -476,7 +485,7 @@ async def handle_worker_conn(ctx: WorkerContext) -> None:
                 # the transfer completes.
                 blob = await ctx.collect_session_state(cid) if hasattr(ctx, "collect_session_state") else b""
                 ctx.retired_cids[cid] = int(datetime.today().timestamp())
-                await HandoffTransport.send_state(cid, blob)
+                await HandoffTransport.send_state(cid, blob, ctx)
                 ctx.conn.send_bytes(utils.u8(constants.DISPATCHER_CMD_HANDOFF_DONE) + utils.u64(cid))
 
             elif cmd_id == constants.GAMELOGIC_MSG_TO_CLIENT:

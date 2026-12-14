@@ -21,7 +21,7 @@ import config
 class DispatcherTimeout(Exception):
     pass
 
-UDS_PATH = utils.pick_temp_dir() + "/" + config.LOGIC_SOCK_RELATIVE_DIR
+UDS_PATH = utils.pick_temp_dir(0) + "/" + config.LOGIC_SOCK_RELATIVE_DIR
 
 # ---------------------------------------------------------------------------
 # Dispatcher
@@ -105,7 +105,6 @@ async def dispatcher_loop(dispatcher_conns: dict[int, Connection],
                 if __wid in conn_tasks:
                     conn_tasks[__wid].cancel()
                 conn_tasks[__wid] = asyncio.create_task(conn_reader(__wid, new_conn, queue))
-                loop.run_in_executor(worker_exec[__wid], worker_writer, new_conn, worker_exec_q[__wid])
             elif _msg[0] == constants.MAIN_SHUTDOWN:
                 # Main tells us to shut down. We exit the loop.
                 break
@@ -200,6 +199,7 @@ async def dispatcher_loop(dispatcher_conns: dict[int, Connection],
     async def conn_reader(worker_id: int, conn_par: Connection,
                           q_par: asyncio.Queue) -> None:
         consequtive_noncritical_fail: int = 0
+        slower_noncritical_fail: bool = False
         async def do_cleanup():
             await q_par.put((constants.DISPATCHER_Q_WORKER_CLOSED, worker_id, None))
             with contextlib.suppress(Exception):
@@ -214,16 +214,21 @@ async def dispatcher_loop(dispatcher_conns: dict[int, Connection],
                 elif data == b"":
                     if consequtive_noncritical_fail < 10:
                         if consequtive_noncritical_fail > 0:
-                            await asyncio.sleep(0.01)
+                            if slower_noncritical_fail:
+                                await asyncio.sleep(2)
+                            else:
+                                await asyncio.sleep(0.01)
                         consequtive_noncritical_fail += 1
                     else:
                         with contextlib.suppress(Exception):
-                            ctl.send((constants.MAIN_RESTART_WORKER, worker_id))
+                            restart_worker(worker_id)
+                            slower_noncritical_fail = True
                             await asyncio.sleep(0.01)
                         consequtive_noncritical_fail = 0
                     continue
 
                 consequtive_noncritical_fail = 0
+                slower_noncritical_fail = False
                 await q_par.put((constants.DISPATCHER_Q_WORKER_EVENT, worker_id, data))
             except (EOFError, ConnectionResetError, OSError):
                 await do_cleanup()
@@ -278,8 +283,8 @@ async def dispatcher_loop(dispatcher_conns: dict[int, Connection],
             owner = cid_to_worker_par.get(cid)
             if owner is None:
                 # There was no previous owner, so we make this worker the owner.
-                cid_to_worker_par[cid] = wid_par
-                send_to_worker(wid_par, utils.u8(constants.DISPATCHER_RESPONSE_OK_RENEW) + utils.u64(cid))
+                if send_to_worker(wid_par, utils.u8(constants.DISPATCHER_RESPONSE_OK_RENEW) + utils.u64(cid)):
+                    cid_to_worker_par[cid] = wid_par
             elif owner == wid_par:
                 # This worker was the correct owner
                 send_to_worker(wid_par, utils.u8(constants.DISPATCHER_RESPONSE_OK_SAME) + utils.u64(cid))
@@ -307,11 +312,10 @@ async def dispatcher_loop(dispatcher_conns: dict[int, Connection],
                     logging.warning(f"[D] Could not send abort command to worker {wid_par}.")
 
                 return
-            pending_transfer[cid] = wid_par
             # forward to holder
-
-            send_to_worker(holder, utils.u8(constants.DISPATCHER_CMD_HANDOFF_REQUEST) + utils.u64(cid) +
-                           utils.u8(wid_par))
+            if send_to_worker(holder, utils.u8(constants.DISPATCHER_CMD_HANDOFF_REQUEST) + utils.u64(cid) +
+                                      utils.u8(wid_par)):
+                pending_transfer[cid] = wid_par
 
         elif cmd_id == constants.DISPATCHER_CMD_HANDOFF_DONE:
             # Connection had gone to the wrong worker, and got transferred. This means the transfer is done.
@@ -324,8 +328,8 @@ async def dispatcher_loop(dispatcher_conns: dict[int, Connection],
 
             if not send_to_worker(acceptor, utils.u8(constants.DISPATCHER_RESPONSE_TRANSFER_DONE) +
                                                    utils.u64(cid)):
-                if cid in pending_transfer:
-                    pending_transfer.pop(cid)
+                if cid in cid_to_worker_par:
+                    cid_to_worker_par.pop(cid)
                 logging.warning(f"[D] Could not send transfer done to worker {acceptor}")
 
         elif cmd_id in (constants.DISPATCHER_CMD_TOLOGIC, constants.DISPATCHER_CMD_INSTALL_STATE,

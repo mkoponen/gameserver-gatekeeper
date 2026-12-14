@@ -15,7 +15,7 @@ import dispatcher
 import worker
 import constants
 
-UDS_PATH = utils.pick_temp_dir() + "/" + config.LOGIC_SOCK_RELATIVE_DIR
+UDS_PATH = utils.pick_temp_dir(-1) + "/" + config.LOGIC_SOCK_RELATIVE_DIR
 RAW_EXTRANET_ADDR = None
 
 def get_target_worker_count() -> int:
