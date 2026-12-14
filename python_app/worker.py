@@ -1,3 +1,4 @@
+from __future__ import annotations
 from pathlib import Path
 
 import utils
@@ -18,7 +19,7 @@ from datetime import datetime
 import multiprocessing
 import socket
 
-from dispatcher import DispatcherTimeout
+from exceptions import DispatcherTimeout
 import config
 
 # Prefers /var/run if it can be written to, defaults to /tmp if not.
@@ -116,13 +117,19 @@ class WorkerContext:
         self.pending_reply: dict[int, asyncio.Future] = {}
         
         # incoming spontaneous logic messages that arrive for a cid whose
-        # handshake has not completed yet; delivered once the writer is set.
-        self.deferred_logic: dict[int, list[bytes]] = {}
+        # handshake has not completed yet; delivered once the writer is set. The float is monotonic time.
+        self.deferred_logic: dict[int, list[tuple[bytes, float]]] = {}
 
         # Cids that have been transferred, and hence we can't generate the same cid as new.
         self.retired_cids: dict[int, int] = {}
         self.msg_len_limit = 65535
-        self.handoff_dir = utils.pick_temp_dir(worker_id)
+        self.handoff_dir = utils.pick_temp_dir()
+
+    def deferred_logic_total_size(self) -> int:
+        l = 0
+        for item in self.deferred_logic.values():
+            l += len(item)
+        return l
 
     def alloc_cid(self) -> int:
         worker_byte = self.worker_id & 0xFF
@@ -154,7 +161,7 @@ class WorkerContext:
     def install_writer(self, cid: int, writer: asyncio.StreamWriter) -> None:
         self.client_writers[cid] = writer
         for payload in self.deferred_logic.pop(cid, []):
-            writer.write(build_ws_frame_from_bytes(payload))
+            writer.write(build_ws_frame_from_bytes(payload[0]))
 
     def drop_cid(self, cid: int) -> asyncio.StreamWriter | None:
         writer = self.client_writers.pop(cid, None)
@@ -455,6 +462,10 @@ async def handle_periodic_tasks(ctx: WorkerContext) -> None:
         else:
             logging.warning(f"[W{ctx.worker_id}] skip heartbeat because system too slow")
 
+        for cid in ctx.deferred_logic.keys():
+            # We can't remove items in a for-loop, so we have to make a new list with comprehension.
+            ctx.deferred_logic[cid] = [entry for entry in ctx.deferred_logic[cid] if entry[1]+20 > t0]
+
         await asyncio.sleep(5)
 
 async def handle_worker_conn(ctx: WorkerContext) -> None:
@@ -495,7 +506,10 @@ async def handle_worker_conn(ctx: WorkerContext) -> None:
                 writer = ctx.client_writers.get(cid)
                 if writer is None:
                     # handshake not done yet (or transfer in progress)
-                    ctx.deferred_logic.setdefault(cid, []).append(payload)
+                    if (ctx.deferred_logic_total_size() > 256 or
+                            (cid in ctx.deferred_logic and len(ctx.deferred_logic[cid]) > 16)):
+                        continue
+                    ctx.deferred_logic.setdefault(cid, []).append((payload, monotonic()))
                     continue
                 writer.write(build_ws_frame_from_bytes(payload))
                 await fail_if_slow(writer, cid, ctx)
@@ -506,6 +520,7 @@ async def handle_worker_conn(ctx: WorkerContext) -> None:
                 for cid in list(ctx.client_writers.keys()):
                     ctx.client_writers[cid].transport.abort()
                     ctx.drop_cid(cid)
+                ctx.deferred_logic.clear()
 
             elif cmd_id >= 0x80:
                 # a reply for some handshake: cid follows in bytes 1..9

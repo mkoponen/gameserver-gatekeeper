@@ -18,10 +18,8 @@ import utils
 import constants
 import config
 
-class DispatcherTimeout(Exception):
-    pass
 
-UDS_PATH = utils.pick_temp_dir(0) + "/" + config.LOGIC_SOCK_RELATIVE_DIR
+UDS_PATH = utils.pick_temp_dir() + "/" + config.LOGIC_SOCK_RELATIVE_DIR
 
 # ---------------------------------------------------------------------------
 # Dispatcher
@@ -40,6 +38,7 @@ async def dispatcher_loop(dispatcher_conns: dict[int, Connection],
     worker_exec: dict[int, Executor] = {}
     worker_exec_q: dict[int, ThreadsafeQueue] = {}
     loop = asyncio.get_running_loop()
+    slower_noncritical_fail: bool = False
 
     def send_to_worker(wid_par: int, msg: bytes) -> bool:
         _q = worker_exec_q.get(wid_par)
@@ -198,8 +197,8 @@ async def dispatcher_loop(dispatcher_conns: dict[int, Connection],
 
     async def conn_reader(worker_id: int, conn_par: Connection,
                           q_par: asyncio.Queue) -> None:
+        nonlocal slower_noncritical_fail
         consequtive_noncritical_fail: int = 0
-        slower_noncritical_fail: bool = False
         async def do_cleanup():
             await q_par.put((constants.DISPATCHER_Q_WORKER_CLOSED, worker_id, None))
             with contextlib.suppress(Exception):
@@ -228,7 +227,6 @@ async def dispatcher_loop(dispatcher_conns: dict[int, Connection],
                     continue
 
                 consequtive_noncritical_fail = 0
-                slower_noncritical_fail = False
                 await q_par.put((constants.DISPATCHER_Q_WORKER_EVENT, worker_id, data))
             except (EOFError, ConnectionResetError, OSError):
                 await do_cleanup()
@@ -283,8 +281,8 @@ async def dispatcher_loop(dispatcher_conns: dict[int, Connection],
             owner = cid_to_worker_par.get(cid)
             if owner is None:
                 # There was no previous owner, so we make this worker the owner.
-                if send_to_worker(wid_par, utils.u8(constants.DISPATCHER_RESPONSE_OK_RENEW) + utils.u64(cid)):
-                    cid_to_worker_par[cid] = wid_par
+                send_to_worker(wid_par, utils.u8(constants.DISPATCHER_RESPONSE_OK_RENEW) + utils.u64(cid))
+
             elif owner == wid_par:
                 # This worker was the correct owner
                 send_to_worker(wid_par, utils.u8(constants.DISPATCHER_RESPONSE_OK_SAME) + utils.u64(cid))
