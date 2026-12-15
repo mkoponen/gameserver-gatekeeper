@@ -1,3 +1,6 @@
+# type: ignore[unreachable-code]
+# async functions currently cause this inspection in PyCharm to become unreliable
+
 import asyncio
 from concurrent.futures import Executor
 from concurrent.futures.thread import ThreadPoolExecutor
@@ -17,7 +20,6 @@ from os import unlink
 import utils
 import constants
 import config
-import protocol
 
 
 UDS_PATH = utils.pick_temp_dir() + "/" + config.LOGIC_SOCK_RELATIVE_DIR
@@ -40,6 +42,8 @@ async def dispatcher_loop(dispatcher_conns: dict[int, Connection],
     worker_exec_q: dict[int, ThreadsafeQueue] = {}
     loop = asyncio.get_running_loop()
     slower_fail_until: float = 0
+    game_logic_pending_msgs: list[bytes] = []
+    had_game_logic_disconnect = False
 
     def send_to_worker(wid_par: int, msg: bytes) -> bool:
         _q = worker_exec_q.get(wid_par)
@@ -124,6 +128,8 @@ async def dispatcher_loop(dispatcher_conns: dict[int, Connection],
 
     def handle_game_logic_exit():
         logging.warning(f"Game logic died, invalidating all cids")
+        nonlocal had_game_logic_disconnect
+        had_game_logic_disconnect = True
         cid_to_worker_par.clear()
         for __wid in dispatcher_conns:
             if not send_to_worker(__wid, utils.u8(constants.WORKER_INVALIDATE_ALL_CIDS)):
@@ -132,16 +138,30 @@ async def dispatcher_loop(dispatcher_conns: dict[int, Connection],
 
         pending_transfer.clear()
         nonlocal game_logic_writer
-        game_logic_writer = None
+        if game_logic_writer is not None:
+            game_logic_writer.close()
+            game_logic_writer = None
 
 
     async def handle_logic_connection(reader: asyncio.StreamReader,
                                       writer: asyncio.StreamWriter) -> None:
 
+        nonlocal had_game_logic_disconnect
+        if had_game_logic_disconnect:
+            logging.info(f"[D] Game logic reconnected.")
+
         # Listen to messages from game logic process
         nonlocal game_logic_writer
         game_logic_writer = writer
+        if game_logic_writer is None:
+            logging.error(f"[D] Tried to set up game logic with writer as None.")
+            return None
         try:
+            for data in game_logic_pending_msgs:
+                game_logic_writer.write(data)
+                asyncio.create_task(_safe_drain(game_logic_writer))
+            game_logic_pending_msgs.clear()
+
             while True:
                 # The game logic does base64-encoding to all but the initial bytes, and can therefore
                 # separate messages with '\n' allowing us to use readline
@@ -269,6 +289,13 @@ async def dispatcher_loop(dispatcher_conns: dict[int, Connection],
     ctl_task = asyncio.create_task(ctl_reader())
     periodic_task = asyncio.create_task(handle_periodic_tasks())
 
+    def defer_game_logic_msg(data: bytes) -> bool:
+        if len(game_logic_pending_msgs) < 1024:
+            game_logic_pending_msgs.append(data)
+            return True
+        else:
+            return False
+
     def on_logic(reader, writer):
         _t = asyncio.create_task(handle_logic_connection(reader, writer))
         logic_tasks.add(_t); _t.add_done_callback(logic_tasks.discard)
@@ -316,13 +343,16 @@ async def dispatcher_loop(dispatcher_conns: dict[int, Connection],
         elif cmd_id == constants.DISPATCHER_CMD_SWITCH_CID:
             old_cid = int.from_bytes(payload_par[1:9], "big")
             new_cid = int.from_bytes(payload_par[9:17], "big")
-            if old_cid in cid_to_worker_par:
+            if cid_to_worker_par.get(old_cid) == wid_par:
                 cid_to_worker_par.pop(old_cid)
             cid_to_worker_par[new_cid] = wid_par
+            data = utils.u8(utils.to_logic_cmd_id(cmd_id)) + payload_par[1:9] + payload_par[9:17]
+            # Worker has created a new cid, and now we must store it.
             if game_logic_writer is not None:
-                # Worker has created a new cid, and now we must store it.
-                game_logic_writer.write(utils.u8(protocol.PROTO_SWITCH_CID) + payload_par[1:9] + payload_par[9:17])
+                game_logic_writer.write(data)
                 asyncio.create_task(_safe_drain(game_logic_writer))
+            elif not defer_game_logic_msg(data):
+                logging.warning(f"[D] too many pending messages to game logic. Discard.")
 
         elif cmd_id == constants.DISPATCHER_CMD_CLAIMCID:
             # Worker is claiming this cid for itself.

@@ -28,6 +28,15 @@ _LEANKEEPER_SOCK = "/tmp/game_front.sock"
 # Only connect to extranet through leankeeper
 _ALLOW_RAW_EXTRANET = False
 
+DEFERRED_MAX_BYTES   = 4 * 1024 * 1024   # global ceiling, bytes — pick deliberately
+DEFERRED_MAX_PER_CID = 16                # per-cid, entry count
+
+class DeferredBacklog:
+    __slots__ = ("items", "nbytes")
+    def __init__(self) -> None:
+        self.items: list[tuple[bytes, float]] = []
+        self.nbytes: int = 0
+
 class ClientTimeout(Exception):
     pass
 
@@ -118,7 +127,9 @@ class WorkerContext:
         
         # incoming spontaneous logic messages that arrive for a cid whose
         # handshake has not completed yet; delivered once the writer is set. The float is monotonic time.
-        self.deferred_logic: dict[int, list[tuple[bytes, float]]] = {}
+        # The outer tuple's second int is current total data for this cid.
+        self.deferred_logic: dict[int, DeferredBacklog] = {}
+        self._deferred_bytes: int = 0
 
         # Cids that have been transferred, and hence we can't generate the same cid as new.
         self.retired_cids: dict[int, int] = {}
@@ -126,11 +137,24 @@ class WorkerContext:
         self.handoff_dir = utils.pick_temp_dir()
         self.disallow_drain_until: float = 0
 
+    def add_deferred_logic(self, cid: int, data: bytes) -> None:
+        b = self.deferred_logic.get(cid)
+        if b is None:
+            b = DeferredBacklog()
+            self.deferred_logic[cid] = b
+        b.items.append((data, monotonic()))
+        b.nbytes += len(data)
+        self._deferred_bytes += len(data)
+
     def deferred_logic_total_size(self) -> int:
-        l = 0
-        for item in self.deferred_logic.values():
-            l += len(item)
-        return l
+        return self._deferred_bytes
+
+    def pop_deferred_logic(self, cid: int) -> list[tuple[bytes, float]]:
+        b = self.deferred_logic.pop(cid, None)
+        if b is None:
+            return []
+        self._deferred_bytes -= b.nbytes
+        return b.items
 
     def alloc_cid(self) -> int:
         worker_byte = self.worker_id & 0xFF
@@ -162,8 +186,9 @@ class WorkerContext:
     async def install_writer(self, cid: int, writer: asyncio.StreamWriter) -> None:
         self.client_writers[cid] = writer
         total_bytes = 0
-        for payload in self.deferred_logic.pop(cid, []):
-            data_to_send = build_ws_frame_from_bytes(payload[0])
+        for entry in self.pop_deferred_logic(cid):
+            payload = entry[0]
+            data_to_send = build_ws_frame_from_bytes(payload)
             writer.write(data_to_send)
             total_bytes += len(data_to_send)
         if total_bytes > 2 * self.msg_len_limit:
@@ -183,7 +208,7 @@ class WorkerContext:
     def drop_cid(self, cid: int) -> asyncio.StreamWriter | None:
         writer = self.client_writers.pop(cid, None)
         self.client_readers.pop(cid, None)
-        self.deferred_logic.pop(cid, None)
+        self.pop_deferred_logic(cid)
         return writer
 
 async def serve_leankeeper(sock, ctx):
@@ -345,10 +370,9 @@ async def handle_client(reader: asyncio.StreamReader,
                     status = "RESUME"
                 elif op == constants.DISPATCHER_RESPONSE_OK_RENEW:
                     cid = ctx.alloc_cid()
-                    if cid is None:
-                        logging.error(f"[W%d] cannot allocate a new cid.")
-                        return None
-                    # Game logic needs to also know about this renewal.
+                    # Game logic needs to also know about this renewal. Warning suppression because PyCharm fails to
+                    # notice that allow_cid cannot return a None, which it was worried about.
+                    # noinspection bad-argument-type
                     ctx.conn.send_bytes(utils.u8(constants.DISPATCHER_CMD_SWITCH_CID) + utils.u64(requested_cid) +
                                         utils.u64(cid))
                     status = "NEW"
@@ -481,11 +505,14 @@ async def handle_periodic_tasks(ctx: WorkerContext) -> None:
         else:
             logging.warning(f"[W{ctx.worker_id}] skip heartbeat because system too slow")
 
-        ctx.deferred_logic = {
-            cid: kept
-            for cid, entries in ctx.deferred_logic.items()
-            if (kept := [e for e in entries if e[1] + 20 > t0])
-        }
+        kept: dict[int, DeferredBacklog] = {}
+        for cid, b in ctx.deferred_logic.items():
+            b.items = [e for e in b.items if e[1] + 20 > t0]
+            if b.items:
+                b.nbytes = sum(len(p) for p, _ in b.items)
+                kept[cid] = b
+        ctx.deferred_logic = kept
+        ctx._deferred_bytes = sum(b.nbytes for b in kept.values())
 
         await asyncio.sleep(5)
 
@@ -527,10 +554,11 @@ async def handle_worker_conn(ctx: WorkerContext) -> None:
                 writer = ctx.client_writers.get(cid)
                 if writer is None:
                     # handshake not done yet (or transfer in progress)
-                    if (ctx.deferred_logic_total_size() > 256 or
-                            (cid in ctx.deferred_logic and len(ctx.deferred_logic[cid]) > 16)):
+                    b = ctx.deferred_logic.get(cid)
+                    if (ctx.deferred_logic_total_size() > DEFERRED_MAX_BYTES
+                            or (b is not None and len(b.items) >= DEFERRED_MAX_PER_CID)):
                         continue
-                    ctx.deferred_logic.setdefault(cid, []).append((payload, monotonic()))
+                    ctx.add_deferred_logic(cid, payload)
                     continue
                 writer.write(build_ws_frame_from_bytes(payload))
                 await fail_if_slow(writer, cid, ctx)
