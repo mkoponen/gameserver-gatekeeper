@@ -178,7 +178,7 @@ async def dispatcher_loop(dispatcher_conns: dict[int, Connection],
                 await writer.wait_closed()
 
 
-    async def read_from_conn(conn_par: Connection) -> bytes | None:
+    async def read_from_conn(conn_par: Connection, wid_par: int) -> bytes | None:
         ev = asyncio.Event()
         loop.add_reader(conn_par.fileno(), ev.set)
         try:
@@ -188,7 +188,7 @@ async def dispatcher_loop(dispatcher_conns: dict[int, Connection],
         except (EOFError, OSError):
             return None
         except Exception as _e:
-            logging.error(f"Unexpected exception in read_from_conn: {str(_e)}")
+            logging.exception(f"[D] unexpected {type(_e).__name__} in read_from_conn (worker {wid_par})")
             return b""
         finally:
             with contextlib.suppress(Exception):
@@ -198,6 +198,8 @@ async def dispatcher_loop(dispatcher_conns: dict[int, Connection],
     async def conn_reader(worker_id: int, conn_par: Connection,
                           q_par: asyncio.Queue) -> None:
         # We slow down the errors for 30 minutes, then get back to normal.
+
+        # This has been set to zero at init
         nonlocal slower_fail_until
         consequtive_noncritical_fail: int = 0
         async def do_cleanup():
@@ -207,7 +209,7 @@ async def dispatcher_loop(dispatcher_conns: dict[int, Connection],
 
         while True:
             try:
-                data = await read_from_conn(conn_par)
+                data = await read_from_conn(conn_par, worker_id)
                 if data is None:
                     await do_cleanup()
                     return
@@ -215,16 +217,28 @@ async def dispatcher_loop(dispatcher_conns: dict[int, Connection],
                     if consequtive_noncritical_fail < 10:
                         if consequtive_noncritical_fail > 0:
                             if slower_fail_until > monotonic():
+                                # The deadline for stopping slower fail is still in the future.
                                 await asyncio.sleep(2)
+                            elif slower_fail_until > 0:
+                                # A deadline has been set, but it's in the past. We set to zero, resetting
+                                # the calculation.
+                                slower_fail_until = 0
+                                await asyncio.sleep(0.01)
                             else:
                                 await asyncio.sleep(0.01)
                         consequtive_noncritical_fail += 1
                     else:
+                        restart_worker(worker_id)
+                        # If it's zero, we can accept a new reset time. If it's not zero,
+                        if slower_fail_until == 0:
+                            # A previous loop has reset the logging speed. We set the reset 30min into the future.
+                            slower_fail_until = monotonic() + 30*60
+                        elif slower_fail_until <= monotonic():
+                            # Logging speed has not been reset, and it is in the past. We reset it.
+                            slower_fail_until = 0
                         with contextlib.suppress(Exception):
                             restart_worker(worker_id)
-
-                            slower_fail_until = monotonic() + 30*60
-                            await asyncio.sleep(0.01)
+                        await asyncio.sleep(0.01)
                         consequtive_noncritical_fail = 0
                     continue
 

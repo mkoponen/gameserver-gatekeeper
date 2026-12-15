@@ -122,8 +122,9 @@ class WorkerContext:
 
         # Cids that have been transferred, and hence we can't generate the same cid as new.
         self.retired_cids: dict[int, int] = {}
-        self.msg_len_limit = 65535
+        self.msg_len_limit = constants.INITIAL_MSG_LEN_LIMIT
         self.handoff_dir = utils.pick_temp_dir()
+        self.disallow_drain_until: float = 0
 
     def deferred_logic_total_size(self) -> int:
         l = 0
@@ -158,10 +159,22 @@ class WorkerContext:
         if fut is not None and not fut.done():
             fut.set_result(payload)
 
-    def install_writer(self, cid: int, writer: asyncio.StreamWriter) -> None:
+    async def install_writer(self, cid: int, writer: asyncio.StreamWriter) -> None:
         self.client_writers[cid] = writer
+        total_bytes = 0
         for payload in self.deferred_logic.pop(cid, []):
-            writer.write(build_ws_frame_from_bytes(payload[0]))
+            data_to_send = build_ws_frame_from_bytes(payload[0])
+            writer.write(data_to_send)
+            total_bytes += len(data_to_send)
+        if total_bytes > 2*self.msg_len_limit:
+            # A slow client might have to install relatively much deferred data. But it could also create a DDoS
+            # strategy, having vast amounts of sockets in this stage, having all of them await drain, and hence
+            # explode the coroutine memory consumption. So, we only allow this exception to our no-drain rule once per
+            # second. Our general strategy allows reasonable amounts of degradation to player experience during DDoS.
+            now = monotonic()
+            if self.disallow_drain_until < now:
+                self.disallow_drain_until = now + 1.0
+                await writer.drain()
 
     def drop_cid(self, cid: int) -> asyncio.StreamWriter | None:
         writer = self.client_writers.pop(cid, None)
@@ -373,7 +386,7 @@ async def handle_client(reader: asyncio.StreamReader,
                     utils.u8(constants.DISPATCHER_CMD_INSTALL_STATE) + utils.u64(cid) +
                     utils.u32(len(session_state_from_handoff)) + session_state_from_handoff)
 
-            ctx.install_writer(cid, writer)
+            await ctx.install_writer(cid, writer)
 
             # -- Standard websocket stuff --
 
