@@ -237,9 +237,11 @@ async def dispatcher_loop(dispatcher_conns: dict[int, Connection],
                         ctl.send((constants.MAIN_SET_MSG_LEN, msg_len_limit, failed_workers))
 
 
-        except (ConnectionResetError, asyncio.CancelledError, EOFError):
+        except (ConnectionResetError, EOFError):
             if game_logic_writer is writer:
                 handle_game_logic_exit()
+        except asyncio.CancelledError:
+            raise
         finally:
             if game_logic_writer is writer:
                 game_logic_writer = None

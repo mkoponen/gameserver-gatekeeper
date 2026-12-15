@@ -575,6 +575,8 @@ async def handle_worker_conn(ctx: WorkerContext) -> None:
             elif cmd_id == protocol.PROTO_SET_MSG_CAP:
                 ctx.msg_len_limit = int.from_bytes(data[1:5], "big", signed=False)
                 logging.info(f"Setting new message size cap of {ctx.msg_len_limit}B")
+                for writer in ctx.client_writers.values():
+                    writer.transport.set_write_buffer_limits(high=ctx.msg_len_limit * 3)
 
             elif cmd_id >= 0xe0:
                 # a reply for some handshake: cid follows in bytes 1..9
