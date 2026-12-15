@@ -58,6 +58,37 @@ def get_reserved_core_ids() -> set[int]:
     all_cpus = sorted(list(os.sched_getaffinity(0)))
     return {all_cpus[-1]}  # Example: pinning to the last logical core
 
+def do_worker_restart(wid_par: int, disp_ends_par: dict[int, Connection], work_ends_par: dict[int, Connection],
+                      procs_par: dict[int, multiprocessing.Process],
+                      old_par: multiprocessing.Process | None = None, kill_proc: bool = False,
+                      close_ends: bool = False) -> tuple[Connection[Any, Any], Connection[Any, Any]]:
+    """Restarts the worker process."""
+    disp_ends_par[wid_par].close()
+    work_ends_par[wid_par].close()
+    if old_par:
+        old.join(timeout=0.5)
+        with contextlib.suppress(ValueError):
+            old.close()
+    if kill_proc:
+        procs_par[wid_par].kill()
+        procs_par[wid_par].join(timeout=0.5)
+    _d_end: Connection[Any, Any]
+    _w_end: Connection[Any, Any]
+    # noinspection bad-assignment
+    _d_end, _w_end = multiprocessing.Pipe()
+    disp_ends_par[wid_par] = _d_end
+    work_ends_par[wid_par] = _w_end
+
+    _new_process = multiprocessing.Process(target=worker.start_worker_process,
+                                           args=(wid, RAW_EXTRANET_ADDR, config.PUBLIC_PORT, _w_end, main_log_queue,
+                                                 max_msg_len))
+    _new_process.start()
+    if close_ends:
+        disp_ends_par[wid_par].close()
+        work_ends_par[wid_par].close()
+    procs_par[wid_par] = _new_process
+    return _d_end, _w_end
+
 
 if __name__ == "__main__":
     multiprocessing.set_start_method("spawn")
@@ -72,6 +103,7 @@ if __name__ == "__main__":
     # If it doesn't succeed, we silently continue with just the nice.
     utils.tune_process(5, None)    
     num_workers = max(1, (os.cpu_count() or 4) - 2)
+    max_msg_len = constants.INITIAL_MSG_LEN_LIMIT
     
     if num_workers > 255:
         raise SystemExit("worker index must fit in 8 bits")
@@ -104,13 +136,13 @@ if __name__ == "__main__":
         ctl_dispatcher, ctl_parent = multiprocessing.Pipe()
         p0 = multiprocessing.Process(
             target=dispatcher.start_dispatcher_process,
-            args=(dispatcher_ends, cid_to_worker, ctl_dispatcher, main_log_queue))
+            args=(dispatcher_ends, cid_to_worker, ctl_dispatcher, main_log_queue, max_msg_len))
         p0.start(); procs[0] = p0
 
         for i in range(1, num_workers + 1):
             p = multiprocessing.Process(
                 target=worker.start_worker_process,
-                args=(i, RAW_EXTRANET_ADDR, config.PUBLIC_PORT, worker_ends[i], main_log_queue))
+                args=(i, RAW_EXTRANET_ADDR, config.PUBLIC_PORT, worker_ends[i], main_log_queue, max_msg_len))
             p.start(); procs[i] = p
             worker_ends[i].close()
             dispatcher_ends[i].close()
@@ -128,50 +160,29 @@ if __name__ == "__main__":
                 # -- But we are responsible for the cleanup --
                 wid = msg[1]
                 logging.error(f"[main] worker {wid} died.")
-                # reap the dead worker (it has already exited)
                 old = procs[wid]
-                dispatcher_ends[wid].close()
-                worker_ends[wid].close()
-                old.join(timeout=0.5)
-                with contextlib.suppress(ValueError):
-                    old.close()
+                do_worker_restart(wid, dispatcher_ends, worker_ends, procs, old, False, True)
 
-                # create the replacement pipe, hand the dispatcher its end, start the worker
-                # noinspection bad-assignment
-                d_end, w_end = multiprocessing.Pipe()
-                ctl_parent.send((constants.MAIN_NEW_CONN, wid, d_end))
-                dispatcher_ends[wid] = d_end
-                worker_ends[wid] = w_end
-
-                new_process = multiprocessing.Process(target=worker.start_worker_process,
-                                                      args=(wid, RAW_EXTRANET_ADDR, config.PUBLIC_PORT, w_end,
-                                                            main_log_queue))
-                new_process.start()
-                d_end.close()
-                worker_ends[wid].close()
-                procs[wid] = new_process
             elif msg[0] == constants.MAIN_RESTART_WORKER:
                 wid = msg[1]
-                dispatcher_ends[wid].close()
-                worker_ends[wid].close()
-                procs[wid].kill()
-                procs[wid].join(timeout=0.5)
-                # noinspection bad-assignment
-                d_end, w_end = multiprocessing.Pipe()
-                dispatcher_ends[wid] = d_end
-                worker_ends[wid] = w_end
 
-                new_process = multiprocessing.Process(target=worker.start_worker_process,
-                                                      args=(wid, RAW_EXTRANET_ADDR, config.PUBLIC_PORT, w_end,
-                                                            main_log_queue))
-                new_process.start()
-                procs[wid] = new_process
+                d_end, w_end = do_worker_restart(wid, dispatcher_ends, worker_ends, procs, None, True,
+                                                 False)
+
                 ctl_parent.send((constants.MAIN_NEW_CONN, wid, d_end))
                 d_end.close()
                 w_end.close()
             elif msg[0] == constants.MAIN_SHUTDOWN:
                 # Dispatcher tells us to shut the entire system down, so we exit the loop
                 break
+            elif msg[0] == constants.MAIN_SET_MSG_LEN:
+
+                for failed_worker in msg[2]:
+                    d_end, w_end = do_worker_restart(failed_worker, dispatcher_ends, worker_ends, procs)
+                    ctl_parent.send((constants.MAIN_NEW_CONN, failed_worker, dispatcher_ends[failed_worker]))
+                    d_end.close()
+                    w_end.close()
+                max_msg_len = msg[1]
 
     except KeyboardInterrupt:
         pass

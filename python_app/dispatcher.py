@@ -25,7 +25,7 @@ UDS_PATH = utils.pick_temp_dir() + "/" + config.LOGIC_SOCK_RELATIVE_DIR
 # Dispatcher
 # ---------------------------------------------------------------------------
 async def dispatcher_loop(dispatcher_conns: dict[int, Connection],
-                          cid_to_worker_par: dict[int, int], ctl, log_queue: Queue) -> None:
+                          cid_to_worker_par: dict[int, int], ctl, log_queue: Queue, msg_len_par: int) -> None:
 
     game_logic_writer: StreamWriter | None = None
     # The float is a monotonic timestamp of when it was created
@@ -42,7 +42,7 @@ async def dispatcher_loop(dispatcher_conns: dict[int, Connection],
     slower_fail_until: float = 0
     game_logic_pending_msgs: list[bytes] = []
     had_game_logic_disconnect = False
-    msg_len_limit = constants.INITIAL_MSG_LEN_LIMIT
+    msg_len_limit = msg_len_par
 
     def send_to_worker(wid_par: int, msg: bytes) -> bool:
         _q = worker_exec_q.get(wid_par)
@@ -215,9 +215,14 @@ async def dispatcher_loop(dispatcher_conns: dict[int, Connection],
                     nonlocal msg_len_limit
                     msg_len_limit = int.from_bytes(body[0:4], "big", signed=False)
                     logging.info(f"[D] Set new message size limit to {msg_len_limit}B")
+                    failed_workers = []
                     for __wid in dispatcher_conns.keys():
                         if not send_to_worker(__wid, utils.u8(cmd_id) + utils.u32(msg_len_limit)):
                             logging.warning(f"[D] failed to send msg size cap change to worker {__wid}")
+                            failed_workers.append(__wid)
+
+                    with contextlib.suppress(Exception):
+                        ctl.send((constants.MAIN_SET_MSG_LEN, msg_len_limit, failed_workers))
 
 
         except (ConnectionResetError, asyncio.CancelledError, EOFError):
@@ -499,9 +504,9 @@ async def _safe_drain(writer: StreamWriter) -> None:
         pass
 
 def start_dispatcher_process(dispatcher_conns, cid_to_worker_par, ctl: Connection[Any, Any],
-                             log_queue: Queue):
+                             log_queue: Queue, msg_len_par: int):
     try:
-        asyncio.run(dispatcher_loop(dispatcher_conns, cid_to_worker_par, ctl, log_queue))
+        asyncio.run(dispatcher_loop(dispatcher_conns, cid_to_worker_par, ctl, log_queue, msg_len_par))
     except KeyboardInterrupt:
         pass
 

@@ -636,7 +636,7 @@ async def leankeeper_task(ctx: WorkerContext) -> None:
 
 
 async def worker_loop(worker_id: int, host: str | None, port: int,
-                      conn: Connection, log_queue: multiprocessing.Queue) -> None:
+                      conn: Connection, log_queue: multiprocessing.Queue, msg_len_par: int) -> None:
     # Main "loop" of the worker (looping happens inside gather, so there is no "while")
     ctx = WorkerContext(worker_id, conn)
     server = None
@@ -653,6 +653,8 @@ async def worker_loop(worker_id: int, host: str | None, port: int,
     root.addHandler(logging.handlers.QueueHandler(log_queue))
     root.setLevel(logging.INFO)
     logging.info(f"[W{worker_id}] listening on {port}")
+    ctx.msg_len_limit = msg_len_par
+    logging.debug(f"[W{worker_id}] logic message limit is {ctx.msg_len_limit}B")
 
     # Heartbeat and all cleanup
     periodic_task = asyncio.create_task(handle_periodic_tasks(ctx))
@@ -665,11 +667,11 @@ async def worker_loop(worker_id: int, host: str | None, port: int,
         await asyncio.gather(worker_task, periodic_task, leankeeper_task(ctx))
 
 def start_worker_process(worker_id: int, host: str | None, port: int,
-                         conn: Connection, log_queue: multiprocessing.Queue) -> None:
+                         conn: Connection, log_queue: multiprocessing.Queue, msg_len_par: int) -> None:
     try:
         utils.tune_process(19, None)
-        asyncio.run(worker_loop(worker_id, host, port, conn, log_queue))
-    except (KeyboardInterrupt, ConnectionResetError):
+        asyncio.run(worker_loop(worker_id, host, port, conn, log_queue, msg_len_par))
+    except (KeyboardInterrupt, ConnectionResetError, EOFError):
         pass
 
 if __name__ == "__main__":

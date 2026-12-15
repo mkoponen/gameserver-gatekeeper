@@ -2,11 +2,8 @@ import protocol
 
 # Note that all numbers represented in bytes are big-endian even if the comment doesn't mention it.
 
-DISPATCHER_RESPONSE_ABORT          = 0xe0
-DISPATCHER_RESPONSE_OK_SAME        = 0xe1
-DISPATCHER_RESPONSE_OK_RENEW       = 0xe2
-DISPATCHER_RESPONSE_OK_TRANSFER    = 0xe3   # holder_worker_id(1)
-DISPATCHER_RESPONSE_TRANSFER_DONE  = 0xe4   # cid(8)
+# Ranges 0xc0-0xdf are for commands going thorugh dispatcher, 0xe0-0xff are for replies. 0x00-0xbf are for game logic to
+# define it however it wants.
 
 DISPATCHER_CMD_QUERYCID = 0xc0
 DISPATCHER_CMD_STORECID = 0xc1
@@ -20,6 +17,12 @@ DISPATCHER_CMD_HEARTBEAT = 0xc8
 DISPATCHER_CMD_SWITCH_CID = 0xc9
 DISPATCHER_CMD_SET_MSG_LEN = 0xca
 
+DISPATCHER_RESPONSE_ABORT          = 0xe0
+DISPATCHER_RESPONSE_OK_SAME        = 0xe1
+DISPATCHER_RESPONSE_OK_RENEW       = 0xe2
+DISPATCHER_RESPONSE_OK_TRANSFER    = 0xe3   # holder_worker_id(1)
+DISPATCHER_RESPONSE_TRANSFER_DONE  = 0xe4   # cid(8)
+
 WORKER_INVALIDATE_ALL_CIDS = 0x01
 WORKER_SET_MSG_CAP = 0x02
 
@@ -27,6 +30,7 @@ MAIN_RESTART_WORKER = 0x01
 MAIN_WORKER_DIED = 0x02
 MAIN_SHUTDOWN = 0x03
 MAIN_NEW_CONN = 0x04
+MAIN_SET_MSG_LEN = 0x05
 
 DISPATCHER_Q_WORKER_EVENT = 0x01
 DISPATCHER_Q_WORKER_CLOSED = 0x02
