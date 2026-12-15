@@ -160,6 +160,7 @@ if __name__ == "__main__":
                 old = procs[wid]
                 d_end, _ = do_worker_restart(wid, dispatcher_ends, worker_ends, procs, max_msg_len, main_log_queue, old,
                                              False)
+                ctl_parent.send((constants.MAIN_NEW_CONN, wid, d_end))
                 d_end.close()
                 worker_ends[wid].close()
 

@@ -185,6 +185,8 @@ async def dispatcher_loop(dispatcher_conns: dict[int, Connection],
                 asyncio.create_task(_safe_drain(writer))
             game_logic_pending_msgs.clear()
 
+            consequtive_noncritical_fail = 0
+
             while True:
                 result = await read_from_logic(reader)
                 if result is None:
@@ -192,11 +194,17 @@ async def dispatcher_loop(dispatcher_conns: dict[int, Connection],
                         handle_game_logic_exit()
                     break
                 elif result == (0, 0, b""):
-                    # Some unexpected error happened that doesn't look like disconnection. Ignore.
-                    continue
+                    # Some unexpected error happened that doesn't look like disconnection.
+                    too_many = await sleep_appropriately(consequtive_noncritical_fail)
+                    if too_many:
+                        break
+                    else:
+                        consequtive_noncritical_fail += 1
+                        continue
                 if result is None:
                     # PyCharm needs this to be convinced it's not None, although it can't be.
                     break
+                consequtive_noncritical_fail = 0
                 # -- Self explanatory below this --
                 cid = result[0]
                 cmd_id = result[1]
@@ -252,6 +260,35 @@ async def dispatcher_loop(dispatcher_conns: dict[int, Connection],
         finally:
             with contextlib.suppress(Exception):
                 loop.remove_reader(conn_par.fileno())
+
+    # Returning True means over 10 failures, false means under. Giving -1 forces long sleep and returns False.
+    async def sleep_appropriately(cons_par: int) -> bool:
+        nonlocal slower_fail_until
+
+        if cons_par < 0:
+            await asyncio.sleep(2)
+            return False
+        elif cons_par < 10:
+            if slower_fail_until > monotonic():
+                # The deadline for stopping slower fail is still in the future.
+                await asyncio.sleep(2)
+            elif slower_fail_until > 0:
+                # A deadline has been set, but it's in the past. We set to zero, resetting
+                # the calculation.
+                slower_fail_until = 0
+                await asyncio.sleep(0.01)
+            else:
+                await asyncio.sleep(0.01)
+            return False
+        else:
+            # If it's zero, we can accept a new reset time.
+            if slower_fail_until == 0:
+                # A previous loop has reset the logging speed. We set the reset 30min into the future.
+                slower_fail_until = monotonic() + 30 * 60
+            elif slower_fail_until <= monotonic():
+                # Logging speed has not been reset, and it is in the past. We reset it.
+                slower_fail_until = 0
+            return True
             
 
     async def conn_reader(worker_id: int, conn_par: Connection,
@@ -273,36 +310,16 @@ async def dispatcher_loop(dispatcher_conns: dict[int, Connection],
                     await do_cleanup()
                     return
                 elif data == b"":
-                    if consequtive_noncritical_fail < 10:
-                        if slower_fail_until > monotonic():
-                            # The deadline for stopping slower fail is still in the future.
-                            await asyncio.sleep(2)
-                        elif slower_fail_until > 0:
-                            # A deadline has been set, but it's in the past. We set to zero, resetting
-                            # the calculation.
-                            slower_fail_until = 0
-                            await asyncio.sleep(0.01)
-                        else:
-                            await asyncio.sleep(0.01)
-                        consequtive_noncritical_fail += 1
-                    else:
-                        # If it's zero, we can accept a new reset time.
-                        if slower_fail_until == 0:
-                            # A previous loop has reset the logging speed. We set the reset 30min into the future.
-                            slower_fail_until = monotonic() + 30*60
-                        elif slower_fail_until <= monotonic():
-                            # Logging speed has not been reset, and it is in the past. We reset it.
-                            slower_fail_until = 0
+                    restart = await sleep_appropriately(consequtive_noncritical_fail)
+
+                    if restart:
                         with contextlib.suppress(Exception):
                             restart_worker(worker_id)
-                        # We gave the reset command, so we can now do a short sleep since the consequtive fail number
-                        # is reset anyway and if the situation continues, it will go to the first branch with the time-
-                        # based checks.
                         await asyncio.sleep(0.01)
                         consequtive_noncritical_fail = 0
-                    continue
+                    else:
+                        consequtive_noncritical_fail += 1
 
-                consequtive_noncritical_fail = 0
                 await q_par.put((constants.DISPATCHER_Q_WORKER_EVENT, worker_id, data))
             except (EOFError, ConnectionResetError, OSError):
                 await do_cleanup()
@@ -382,7 +399,7 @@ async def dispatcher_loop(dispatcher_conns: dict[int, Connection],
             old_cid = int.from_bytes(payload_par[1:9], "big")
             new_cid = int.from_bytes(payload_par[9:17], "big")
 
-            data = utils.u8(utils.to_logic_cmd_id(cmd_id)) + payload_par[1:9] + utils.u8(8) + payload_par[9:17]
+            data = utils.u8(utils.to_logic_cmd_id(cmd_id)) + payload_par[1:9] + utils.u32(8) + payload_par[9:17]
             # Worker has created a new cid, and now we must store it.
             if game_logic_writer is not None:
                 cid_to_worker_par[new_cid] = wid_par
