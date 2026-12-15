@@ -28,7 +28,7 @@ async def dispatcher_loop(dispatcher_conns: dict[int, Connection],
                           cid_to_worker_par: dict[int, int], ctl, log_queue: Queue) -> None:
 
     game_logic_writer: StreamWriter | None = None
-    pending_transfer: dict[int, int] = {}
+    pending_transfer: dict[int, tuple[int, float]] = {}
     root = logging.getLogger()
     root.addHandler(logging.handlers.QueueHandler(log_queue))
     root.setLevel(logging.INFO)
@@ -113,9 +113,14 @@ async def dispatcher_loop(dispatcher_conns: dict[int, Connection],
                               
     async def handle_periodic_tasks() -> None:
         # Handle any tasks we can do with a granularity of 10 seconds.
+        nonlocal pending_transfer
         while True:
             await asyncio.sleep(10)
             mono_now = monotonic()
+
+            # Can only be pending for about 5min (with 10s granularity), then remove
+            pending_transfer = {cid: entry for cid, entry in pending_transfer.items() if entry[1] > mono_now + 5*60}
+
             for __wid in dispatcher_conns.keys():
                 if __wid in worker_last_heartbeat and worker_last_heartbeat[__wid][0] + 20 >= mono_now:
                     pass # Worker is fine
@@ -349,6 +354,7 @@ async def dispatcher_loop(dispatcher_conns: dict[int, Connection],
                 asyncio.create_task(_safe_drain(game_logic_writer))
             elif not defer_game_logic_msg(data):
                 logging.warning(f"[D] too many pending messages to game logic. Discard.")
+                return
             else:
                 cid_to_worker_par[new_cid] = wid_par
             if cid_to_worker_par.get(old_cid) == wid_par:
@@ -368,9 +374,12 @@ async def dispatcher_loop(dispatcher_conns: dict[int, Connection],
 
                 return
             # forward to holder
-            if send_to_worker(holder, utils.u8(constants.DISPATCHER_CMD_HANDOFF_REQUEST) + utils.u64(cid) +
-                                      utils.u8(wid_par)):
-                pending_transfer[cid] = wid_par
+            # note that the second function actually performs a significant action, but it doesn't get there if the
+            # first condition is false, so we avoid inconsistent state.
+            if len(pending_transfer) <= constants.MAX_PENDING and \
+                    send_to_worker(holder, utils.u8(constants.DISPATCHER_CMD_HANDOFF_REQUEST) + utils.u64(cid) +
+                                           utils.u8(wid_par)):
+                pending_transfer[cid] = (wid_par, monotonic())
 
         elif cmd_id == constants.DISPATCHER_CMD_HANDOFF_DONE:
             # Connection had gone to the wrong worker, and got transferred. This means the transfer is done.
@@ -379,6 +388,8 @@ async def dispatcher_loop(dispatcher_conns: dict[int, Connection],
             if acceptor is None:
                 logging.warning(f"[D] HANDOFF_DONE with no pending transfer for {cid}")
                 return
+            else:
+                acceptor = acceptor[0]
             cid_to_worker_par[cid] = acceptor
 
             if not send_to_worker(acceptor, utils.u8(constants.DISPATCHER_RESPONSE_TRANSFER_DONE) +
