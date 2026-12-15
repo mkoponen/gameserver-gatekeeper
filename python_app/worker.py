@@ -281,7 +281,10 @@ async def read_ws_frame(reader: asyncio.StreamReader, ctx: WorkerContext) -> tup
     masked = (header[1] & 0x80) != 0
     n = header[1] & 0x7F
 
-    if n == 126:
+    if 126 > n > ctx.msg_len_limit:
+        logging.warning(f"[W{ctx.worker_id}] too many bytes in websocket frame: {n}")
+        return None
+    elif n == 126:
         num_in_bytes = await read_safely_exactly(reader, 2)
         if num_in_bytes is None:
             return None
