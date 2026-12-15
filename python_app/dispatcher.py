@@ -160,8 +160,10 @@ async def dispatcher_loop(dispatcher_conns: dict[int, Connection],
                 return None
             data = await reader.readexactly(msg_len)
             return cid, cmd_id, data
-        except (CancelledError, IncompleteReadError):
+        except IncompleteReadError:
             return None
+        except CancelledError:
+            raise
         except Exception as _e:
             logging.exception(f"[D] unexpected {type(_e).__name__} in read_from_logic")
             return 0, 0, b""
@@ -197,18 +199,17 @@ async def dispatcher_loop(dispatcher_conns: dict[int, Connection],
                     # Some unexpected error happened that doesn't look like disconnection.
                     too_many = await sleep_appropriately(consequtive_noncritical_fail)
                     if too_many:
+                        if game_logic_writer is writer:
+                            handle_game_logic_exit()
                         break
                     else:
                         consequtive_noncritical_fail += 1
                         continue
-                if result is None:
-                    # PyCharm needs this to be convinced it's not None, although it can't be.
-                    break
                 consequtive_noncritical_fail = 0
                 # -- Self explanatory below this --
-                cid = result[0]
-                cmd_id = result[1]
-                body = result[2]
+                assert isinstance(result, tuple)
+                cid, cmd_id, body = result
+
                 if cmd_id not in protocol.ALLOWED_LOGIC_MESSAGES and cid not in cid_to_worker_par:
                     # Seeing this is normal. It usually means that game logic only just sent a game state state update
                     # to all, when we knew the client had disconnected but hadn't been able to inform game logic yet.
@@ -261,14 +262,11 @@ async def dispatcher_loop(dispatcher_conns: dict[int, Connection],
             with contextlib.suppress(Exception):
                 loop.remove_reader(conn_par.fileno())
 
-    # Returning True means over 10 failures, false means under. Giving -1 forces long sleep and returns False.
+    # Returning True means over 10 failures, false means under.
     async def sleep_appropriately(cons_par: int) -> bool:
         nonlocal slower_fail_until
 
-        if cons_par < 0:
-            await asyncio.sleep(2)
-            return False
-        elif cons_par < 10:
+        if cons_par < 10:
             if slower_fail_until > monotonic():
                 # The deadline for stopping slower fail is still in the future.
                 await asyncio.sleep(2)
@@ -319,7 +317,8 @@ async def dispatcher_loop(dispatcher_conns: dict[int, Connection],
                         consequtive_noncritical_fail = 0
                     else:
                         consequtive_noncritical_fail += 1
-
+                    continue
+                consequtive_noncritical_fail = 0
                 await q_par.put((constants.DISPATCHER_Q_WORKER_EVENT, worker_id, data))
             except (EOFError, ConnectionResetError, OSError):
                 await do_cleanup()
@@ -345,7 +344,7 @@ async def dispatcher_loop(dispatcher_conns: dict[int, Connection],
     periodic_task = asyncio.create_task(handle_periodic_tasks())
 
     def defer_game_logic_msg(data: bytes) -> bool:
-        if len(game_logic_pending_msgs) < 1024:
+        if len(game_logic_pending_msgs) < constants.MAX_PENDING:
             game_logic_pending_msgs.append(data)
             return True
         else:
