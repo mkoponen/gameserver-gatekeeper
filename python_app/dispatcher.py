@@ -226,6 +226,10 @@ async def dispatcher_loop(dispatcher_conns: dict[int, Connection],
                         continue
                     nonlocal msg_len_limit
                     msg_len_limit = int.from_bytes(body[0:4], "big", signed=False)
+                    if msg_len_limit < constants.MSG_LENGTH_MIN_SIZE:
+                        logging.warning(f"[D] Length cap was {msg_len_limit}, setting to minimum "
+                                        f"{constants.MSG_LENGTH_MIN_SIZE} instead.")
+                        msg_len_limit = constants.MSG_LENGTH_MIN_SIZE
                     logging.info(f"[D] Set new message size limit to {msg_len_limit}B")
                     failed_workers = []
                     for __wid in dispatcher_conns.keys():

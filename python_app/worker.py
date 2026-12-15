@@ -185,6 +185,7 @@ class WorkerContext:
             fut.set_result(payload)
 
     async def install_writer(self, cid: int, writer: asyncio.StreamWriter) -> None:
+        writer.transport.set_write_buffer_limits(high=self.msg_len_limit * 3)
         self.client_writers[cid] = writer
         total_bytes = 0
         for entry in self.pop_deferred_logic(cid):
@@ -285,6 +286,9 @@ async def read_ws_frame(reader: asyncio.StreamReader, ctx: WorkerContext) -> tup
         if num_in_bytes is None:
             return None
         n = int.from_bytes(num_in_bytes)
+        if n > ctx.msg_len_limit:
+            logging.warning(f"[W{ctx.worker_id}] too many bytes in websocket frame: {n}")
+            return None
     elif n == 127:
         num_in_bytes = await read_safely_exactly(reader, 8)
 
@@ -573,6 +577,9 @@ async def handle_worker_conn(ctx: WorkerContext) -> None:
                 ctx._deferred_bytes = 0
 
             elif cmd_id == protocol.PROTO_SET_MSG_CAP:
+                if len(data) < 5:
+                    logging.warning(f"Too little data from dispatcher in PROTO_SET_MSG_CAP: {len(data)}B")
+                    continue
                 ctx.msg_len_limit = int.from_bytes(data[1:5], "big", signed=False)
                 logging.info(f"Setting new message size cap of {ctx.msg_len_limit}B")
                 for writer in ctx.client_writers.values():
