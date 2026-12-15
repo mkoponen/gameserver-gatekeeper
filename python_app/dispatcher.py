@@ -5,10 +5,9 @@ from multiprocessing import Queue
 from queue import Queue as ThreadsafeQueue, Empty as ThreadsafeQueueEmpty, Full as ThreadsafeQueueFull
 # noinspection protected-member
 from multiprocessing.connection import Connection
-from asyncio import StreamWriter
+from asyncio import StreamWriter, CancelledError, IncompleteReadError
 import logging
 import logging.handlers
-import base64
 import contextlib
 from time import monotonic
 from typing import Any
@@ -28,6 +27,7 @@ async def dispatcher_loop(dispatcher_conns: dict[int, Connection],
                           cid_to_worker_par: dict[int, int], ctl, log_queue: Queue) -> None:
 
     game_logic_writer: StreamWriter | None = None
+    # The float is a monotonic timestamp of when it was created
     pending_transfer: dict[int, tuple[int, float]] = {}
     root = logging.getLogger()
     root.addHandler(logging.handlers.QueueHandler(log_queue))
@@ -118,7 +118,7 @@ async def dispatcher_loop(dispatcher_conns: dict[int, Connection],
             await asyncio.sleep(10)
             mono_now = monotonic()
 
-            # Can only be pending for about 5min (with 10s granularity), then remove
+            # Can only be pending for about 5min (with 10s granularity), then remove.
             pending_transfer = {cid: entry for cid, entry in pending_transfer.items() if entry[1] > mono_now + 5*60}
 
             for __wid in dispatcher_conns.keys():
@@ -145,6 +145,20 @@ async def dispatcher_loop(dispatcher_conns: dict[int, Connection],
             game_logic_writer.transport.abort()
             game_logic_writer = None
 
+    async def read_from_logic(reader: asyncio.StreamReader) -> tuple[int, int, bytes] | None:
+        try:
+            data = await reader.readexactly(13)
+            cid = int.from_bytes(data[:8], "big", signed=False)
+            cmd_id = data[8]
+            msg_len = int.from_bytes(data[9:13], "big", signed=False)
+            data = await reader.readexactly(msg_len)
+            return cid, cmd_id, data
+        except (CancelledError, IncompleteReadError):
+            return None
+        except Exception as _e:
+            logging.exception(f"[D] unexpected {type(_e).__name__} in read_from_logic")
+            return 0, 0, b""
+
 
     async def handle_logic_connection(reader: asyncio.StreamReader,
                                       writer: asyncio.StreamWriter) -> None:
@@ -165,30 +179,28 @@ async def dispatcher_loop(dispatcher_conns: dict[int, Connection],
             game_logic_pending_msgs.clear()
 
             while True:
-                # The game logic does base64-encoding to all but the initial bytes, and can therefore
-                # separate messages with '\n' allowing us to use readline
-                line = await reader.readline()
-                if not line:
-                    # This is how readline signals that the socket is broken
+                result = await read_from_logic(reader)
+                if result is None:
                     if game_logic_writer is writer:
                         handle_game_logic_exit()
                     break
-                if len(line) < 9:
-                    # There should never be less than 9 bytes. But if there are, we just ignore it.
+                elif result == (0, 0, b""):
+                    # Some unexpected error happened that doesn't look like disconnection. Ignore.
                     continue
-                # -- Self explanatory below this -- 
-                cid_bytes = line[0:8]
-                cid = int.from_bytes(cid_bytes, "big", signed=False)
-                cmd_id = line[8]
-                body = line[9:].strip()
+                if result is None:
+                    # PyCharm needs this to be convinced it's not None, although it can't be.
+                    break
+                # -- Self explanatory below this --
+                cid = result[0]
+                cmd_id = result[1]
+                body = result[2]
                 if cid not in cid_to_worker_par:
                     logging.warning(f"[D] logic -> unknown cid {cid}")
                     continue
                 if cmd_id == constants.GAMELOGIC_MSG_TO_CLIENT:
-                    _payload = base64.b64decode(body)
                     worker_id = cid_to_worker_par[cid]
-                    if not send_to_worker(worker_id, utils.u8(constants.GAMELOGIC_MSG_TO_CLIENT) + cid_bytes +
-                                                            _payload):
+                    if not send_to_worker(worker_id, utils.u8(constants.GAMELOGIC_MSG_TO_CLIENT) + utils.u64(cid) +
+                                                            body):
                         logging.warning(f"[D] failed to send data to worker {worker_id} for client {cid}")
 
 
