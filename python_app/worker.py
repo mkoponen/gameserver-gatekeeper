@@ -570,6 +570,7 @@ async def handle_worker_conn(ctx: WorkerContext) -> None:
                     ctx.client_writers[cid].transport.abort()
                     ctx.drop_cid(cid)
                 ctx.deferred_logic.clear()
+                ctx._deferred_bytes = 0
 
             elif cmd_id >= 0x80:
                 # a reply for some handshake: cid follows in bytes 1..9

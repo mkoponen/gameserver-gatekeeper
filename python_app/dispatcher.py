@@ -129,7 +129,6 @@ async def dispatcher_loop(dispatcher_conns: dict[int, Connection],
         had_game_logic_disconnect = True
         cid_to_worker_par.clear()
         game_logic_pending_msgs.clear()
-        _deferred_bytes = 0
         for __wid in dispatcher_conns:
             if not send_to_worker(__wid, utils.u8(constants.WORKER_INVALIDATE_ALL_CIDS)):
                 logging.warning(f"Failed to send command to invalidate cids to worker {__wid}, force restart")
@@ -159,7 +158,6 @@ async def dispatcher_loop(dispatcher_conns: dict[int, Connection],
                 writer.write(data)
                 asyncio.create_task(_safe_drain(writer))
             game_logic_pending_msgs.clear()
-            _deferred_bytes = 0
 
             while True:
                 # The game logic does base64-encoding to all but the initial bytes, and can therefore
@@ -195,9 +193,7 @@ async def dispatcher_loop(dispatcher_conns: dict[int, Connection],
         finally:
             if game_logic_writer is writer:
                 game_logic_writer = None
-            writer.close()
-            with contextlib.suppress(Exception):
-                await writer.wait_closed()
+            writer.transport.abort()
 
 
     async def read_from_conn(conn_par: Connection, wid_par: int) -> bytes | None:
@@ -344,8 +340,6 @@ async def dispatcher_loop(dispatcher_conns: dict[int, Connection],
         elif cmd_id == constants.DISPATCHER_CMD_SWITCH_CID:
             old_cid = int.from_bytes(payload_par[1:9], "big")
             new_cid = int.from_bytes(payload_par[9:17], "big")
-            if cid_to_worker_par.get(old_cid) == wid_par:
-                cid_to_worker_par.pop(old_cid)
 
             data = utils.u8(utils.to_logic_cmd_id(cmd_id)) + payload_par[1:9] + payload_par[9:17]
             # Worker has created a new cid, and now we must store it.
@@ -355,9 +349,10 @@ async def dispatcher_loop(dispatcher_conns: dict[int, Connection],
                 asyncio.create_task(_safe_drain(game_logic_writer))
             elif not defer_game_logic_msg(data):
                 logging.warning(f"[D] too many pending messages to game logic. Discard.")
-                return
             else:
                 cid_to_worker_par[new_cid] = wid_par
+            if cid_to_worker_par.get(old_cid) == wid_par:
+                cid_to_worker_par.pop(old_cid)
 
         elif cmd_id == constants.DISPATCHER_CMD_CLAIMCID:
             # Worker is claiming this cid for itself.
