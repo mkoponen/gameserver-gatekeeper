@@ -1,6 +1,3 @@
-# type: ignore[unreachable-code]
-# async functions currently cause this inspection in PyCharm to become unreliable
-
 import asyncio
 from concurrent.futures import Executor
 from concurrent.futures.thread import ThreadPoolExecutor
@@ -131,6 +128,8 @@ async def dispatcher_loop(dispatcher_conns: dict[int, Connection],
         nonlocal had_game_logic_disconnect
         had_game_logic_disconnect = True
         cid_to_worker_par.clear()
+        game_logic_pending_msgs.clear()
+        _deferred_bytes = 0
         for __wid in dispatcher_conns:
             if not send_to_worker(__wid, utils.u8(constants.WORKER_INVALIDATE_ALL_CIDS)):
                 logging.warning(f"Failed to send command to invalidate cids to worker {__wid}, force restart")
@@ -139,7 +138,7 @@ async def dispatcher_loop(dispatcher_conns: dict[int, Connection],
         pending_transfer.clear()
         nonlocal game_logic_writer
         if game_logic_writer is not None:
-            game_logic_writer.close()
+            game_logic_writer.transport.abort()
             game_logic_writer = None
 
 
@@ -148,19 +147,19 @@ async def dispatcher_loop(dispatcher_conns: dict[int, Connection],
 
         nonlocal had_game_logic_disconnect
         if had_game_logic_disconnect:
+            # Pycharm tends to make mistakes with async + nonlocal, hence the suppression
+            # noinspection unreachable-code
             logging.info(f"[D] Game logic reconnected.")
 
         # Listen to messages from game logic process
         nonlocal game_logic_writer
         game_logic_writer = writer
-        if game_logic_writer is None:
-            logging.error(f"[D] Tried to set up game logic with writer as None.")
-            return None
         try:
             for data in game_logic_pending_msgs:
-                game_logic_writer.write(data)
-                asyncio.create_task(_safe_drain(game_logic_writer))
+                writer.write(data)
+                asyncio.create_task(_safe_drain(writer))
             game_logic_pending_msgs.clear()
+            _deferred_bytes = 0
 
             while True:
                 # The game logic does base64-encoding to all but the initial bytes, and can therefore
@@ -168,7 +167,8 @@ async def dispatcher_loop(dispatcher_conns: dict[int, Connection],
                 line = await reader.readline()
                 if not line:
                     # This is how readline signals that the socket is broken
-                    handle_game_logic_exit()
+                    if game_logic_writer is writer:
+                        handle_game_logic_exit()
                     break
                 if len(line) < 9:
                     # There should never be less than 9 bytes. But if there are, we just ignore it.
@@ -190,7 +190,8 @@ async def dispatcher_loop(dispatcher_conns: dict[int, Connection],
 
 
         except (ConnectionResetError, asyncio.CancelledError, EOFError):
-            handle_game_logic_exit()
+            if game_logic_writer is writer:
+                handle_game_logic_exit()
         finally:
             if game_logic_writer is writer:
                 game_logic_writer = None
@@ -345,14 +346,18 @@ async def dispatcher_loop(dispatcher_conns: dict[int, Connection],
             new_cid = int.from_bytes(payload_par[9:17], "big")
             if cid_to_worker_par.get(old_cid) == wid_par:
                 cid_to_worker_par.pop(old_cid)
-            cid_to_worker_par[new_cid] = wid_par
+
             data = utils.u8(utils.to_logic_cmd_id(cmd_id)) + payload_par[1:9] + payload_par[9:17]
             # Worker has created a new cid, and now we must store it.
             if game_logic_writer is not None:
+                cid_to_worker_par[new_cid] = wid_par
                 game_logic_writer.write(data)
                 asyncio.create_task(_safe_drain(game_logic_writer))
             elif not defer_game_logic_msg(data):
                 logging.warning(f"[D] too many pending messages to game logic. Discard.")
+                return
+            else:
+                cid_to_worker_par[new_cid] = wid_par
 
         elif cmd_id == constants.DISPATCHER_CMD_CLAIMCID:
             # Worker is claiming this cid for itself.

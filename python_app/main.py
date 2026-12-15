@@ -1,4 +1,3 @@
-# type: ignore[unreachable-code]
 import contextlib
 import os
 # noinspection protected-member
