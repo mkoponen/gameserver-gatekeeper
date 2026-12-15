@@ -17,6 +17,7 @@ from os import unlink
 import utils
 import constants
 import config
+import protocol
 
 
 UDS_PATH = utils.pick_temp_dir() + "/" + config.LOGIC_SOCK_RELATIVE_DIR
@@ -215,21 +216,19 @@ async def dispatcher_loop(dispatcher_conns: dict[int, Connection],
                     return
                 elif data == b"":
                     if consequtive_noncritical_fail < 10:
-                        if consequtive_noncritical_fail > 0:
-                            if slower_fail_until > monotonic():
-                                # The deadline for stopping slower fail is still in the future.
-                                await asyncio.sleep(2)
-                            elif slower_fail_until > 0:
-                                # A deadline has been set, but it's in the past. We set to zero, resetting
-                                # the calculation.
-                                slower_fail_until = 0
-                                await asyncio.sleep(0.01)
-                            else:
-                                await asyncio.sleep(0.01)
+                        if slower_fail_until > monotonic():
+                            # The deadline for stopping slower fail is still in the future.
+                            await asyncio.sleep(2)
+                        elif slower_fail_until > 0:
+                            # A deadline has been set, but it's in the past. We set to zero, resetting
+                            # the calculation.
+                            slower_fail_until = 0
+                            await asyncio.sleep(0.01)
+                        else:
+                            await asyncio.sleep(0.01)
                         consequtive_noncritical_fail += 1
                     else:
-                        restart_worker(worker_id)
-                        # If it's zero, we can accept a new reset time. If it's not zero,
+                        # If it's zero, we can accept a new reset time.
                         if slower_fail_until == 0:
                             # A previous loop has reset the logging speed. We set the reset 30min into the future.
                             slower_fail_until = monotonic() + 30*60
@@ -238,6 +237,9 @@ async def dispatcher_loop(dispatcher_conns: dict[int, Connection],
                             slower_fail_until = 0
                         with contextlib.suppress(Exception):
                             restart_worker(worker_id)
+                        # We gave the reset command, so we can now do a short sleep since the consequtive fail number
+                        # is reset anyway and if the situation continues, it will go to the first branch with the time-
+                        # based checks.
                         await asyncio.sleep(0.01)
                         consequtive_noncritical_fail = 0
                     continue
@@ -297,7 +299,6 @@ async def dispatcher_loop(dispatcher_conns: dict[int, Connection],
             if owner is None:
                 # There was no previous owner, so we make this worker the owner.
                 send_to_worker(wid_par, utils.u8(constants.DISPATCHER_RESPONSE_OK_RENEW) + utils.u64(cid))
-
             elif owner == wid_par:
                 # This worker was the correct owner
                 send_to_worker(wid_par, utils.u8(constants.DISPATCHER_RESPONSE_OK_SAME) + utils.u64(cid))
@@ -311,6 +312,17 @@ async def dispatcher_loop(dispatcher_conns: dict[int, Connection],
             # Worker has created a new cid, and now we must store it.
             cid = int.from_bytes(payload_par[1:9], "big")
             cid_to_worker_par[cid] = wid_par
+
+        elif cmd_id == constants.DISPATCHER_CMD_SWITCH_CID:
+            old_cid = int.from_bytes(payload_par[1:9], "big")
+            new_cid = int.from_bytes(payload_par[9:17], "big")
+            if old_cid in cid_to_worker_par:
+                cid_to_worker_par.pop(old_cid)
+            cid_to_worker_par[new_cid] = wid_par
+            if game_logic_writer is not None:
+                # Worker has created a new cid, and now we must store it.
+                game_logic_writer.write(utils.u8(protocol.PROTO_SWITCH_CID) + payload_par[1:9] + payload_par[9:17])
+                asyncio.create_task(_safe_drain(game_logic_writer))
 
         elif cmd_id == constants.DISPATCHER_CMD_CLAIMCID:
             # Worker is claiming this cid for itself.

@@ -166,15 +166,19 @@ class WorkerContext:
             data_to_send = build_ws_frame_from_bytes(payload[0])
             writer.write(data_to_send)
             total_bytes += len(data_to_send)
-        if total_bytes > 2*self.msg_len_limit:
-            # A slow client might have to install relatively much deferred data. But it could also create a DDoS
-            # strategy, having vast amounts of sockets in this stage, having all of them await drain, and hence
-            # explode the coroutine memory consumption. So, we only allow this exception to our no-drain rule once per
-            # second. Our general strategy allows reasonable amounts of degradation to player experience during DDoS.
+        if total_bytes > 2 * self.msg_len_limit:
+            if writer.transport.get_write_buffer_size() > writer.transport.get_write_buffer_limits()[1]:
+                return  # If already too much data, fail_if_slow will drop it
+            # If here, the buffer didn't have too much data, but might after this write. Slow client handling could
+            # create a DDoS strategy, having vast amounts of sockets in this stage, having all of them await drain, and
+            # hence explode the coroutine memory consumption. So, we only allow this exception to our no-drain rule once
+            # per second. Our strategy allows reasonable amounts of degradation to player experience during DDoS.
             now = monotonic()
             if self.disallow_drain_until < now:
                 self.disallow_drain_until = now + 1.0
-                await writer.drain()
+                with contextlib.suppress(Exception):
+                    async with asyncio.timeout(0.5):
+                        await writer.drain()
 
     def drop_cid(self, cid: int) -> asyncio.StreamWriter | None:
         writer = self.client_writers.pop(cid, None)
@@ -344,7 +348,9 @@ async def handle_client(reader: asyncio.StreamReader,
                     if cid is None:
                         logging.error(f"[W%d] cannot allocate a new cid.")
                         return None
-                    ctx.conn.send_bytes(utils.u8(constants.DISPATCHER_CMD_STORECID) + utils.u64(cid))
+                    # Game logic needs to also know about this renewal.
+                    ctx.conn.send_bytes(utils.u8(constants.DISPATCHER_CMD_SWITCH_CID) + utils.u64(requested_cid) +
+                                        utils.u64(cid))
                     status = "NEW"
                 elif op == constants.DISPATCHER_RESPONSE_OK_TRANSFER:
                     cid = int.from_bytes(reply[1:9], "big")
