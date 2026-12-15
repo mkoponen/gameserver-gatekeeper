@@ -21,6 +21,7 @@ import socket
 
 from exceptions import DispatcherTimeout
 import config
+import protocol
 
 # Prefers /var/run if it can be written to, defaults to /tmp if not.
 # Socket to leankeeper
@@ -547,8 +548,7 @@ async def handle_worker_conn(ctx: WorkerContext) -> None:
                 await HandoffTransport.send_state(cid, blob, ctx)
                 ctx.conn.send_bytes(utils.u8(constants.DISPATCHER_CMD_HANDOFF_DONE) + utils.u64(cid))
 
-            elif cmd_id == constants.GAMELOGIC_MSG_TO_CLIENT:
-
+            elif cmd_id == protocol.PROTO_TO_CLIENT:
                 cid = int.from_bytes(data[1:9], "big")
                 payload = data[9:]
                 writer = ctx.client_writers.get(cid)
@@ -572,7 +572,11 @@ async def handle_worker_conn(ctx: WorkerContext) -> None:
                 ctx.deferred_logic.clear()
                 ctx._deferred_bytes = 0
 
-            elif cmd_id >= 0x80:
+            elif cmd_id == protocol.PROTO_SET_MSG_CAP:
+                ctx.msg_len_limit = int.from_bytes(data[1:5], "big", signed=False)
+                logging.info(f"Setting new message size cap of {ctx.msg_len_limit}B")
+
+            elif cmd_id >= 0xe0:
                 # a reply for some handshake: cid follows in bytes 1..9
                 cid = int.from_bytes(data[1:9], "big")
                 ctx.deliver_reply(cid, data)

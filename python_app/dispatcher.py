@@ -16,6 +16,7 @@ from os import unlink
 import utils
 import constants
 import config
+import protocol
 
 
 UDS_PATH = utils.pick_temp_dir() + "/" + config.LOGIC_SOCK_RELATIVE_DIR
@@ -41,6 +42,7 @@ async def dispatcher_loop(dispatcher_conns: dict[int, Connection],
     slower_fail_until: float = 0
     game_logic_pending_msgs: list[bytes] = []
     had_game_logic_disconnect = False
+    msg_len_limit = constants.INITIAL_MSG_LEN_LIMIT
 
     def send_to_worker(wid_par: int, msg: bytes) -> bool:
         _q = worker_exec_q.get(wid_par)
@@ -117,9 +119,9 @@ async def dispatcher_loop(dispatcher_conns: dict[int, Connection],
         while True:
             await asyncio.sleep(10)
             mono_now = monotonic()
-
-            # Can only be pending for about 5min (with 10s granularity), then remove.
-            pending_transfer = {cid: entry for cid, entry in pending_transfer.items() if entry[1] > mono_now + 5*60}
+            if pending_transfer:
+                # Can only be pending for about 5min (with 10s granularity), then remove.
+                pending_transfer = {cid: entry for cid, entry in pending_transfer.items() if entry[1] + 5*60 > mono_now}
 
             for __wid in dispatcher_conns.keys():
                 if __wid in worker_last_heartbeat and worker_last_heartbeat[__wid][0] + 20 >= mono_now:
@@ -151,6 +153,11 @@ async def dispatcher_loop(dispatcher_conns: dict[int, Connection],
             cid = int.from_bytes(data[:8], "big", signed=False)
             cmd_id = data[8]
             msg_len = int.from_bytes(data[9:13], "big", signed=False)
+            # absolute ceiling, independent of what logic wants on this particular message. It must set it properly and
+            # therefore assume responsibility for the memory consumption.
+            if msg_len > msg_len_limit:
+                logging.error(f"[D] logic announced {msg_len} bytes; dropping connection")
+                return None
             data = await reader.readexactly(msg_len)
             return cid, cmd_id, data
         except (CancelledError, IncompleteReadError):
@@ -194,14 +201,23 @@ async def dispatcher_loop(dispatcher_conns: dict[int, Connection],
                 cid = result[0]
                 cmd_id = result[1]
                 body = result[2]
-                if cid not in cid_to_worker_par:
+                if cmd_id not in protocol.ALLOWED_LOGIC_MESSAGES and  cid not in cid_to_worker_par:
                     logging.warning(f"[D] logic -> unknown cid {cid}")
                     continue
-                if cmd_id == constants.GAMELOGIC_MSG_TO_CLIENT:
+                if cmd_id == protocol.PROTO_TO_CLIENT:
                     worker_id = cid_to_worker_par[cid]
-                    if not send_to_worker(worker_id, utils.u8(constants.GAMELOGIC_MSG_TO_CLIENT) + utils.u64(cid) +
-                                                            body):
+                    if not send_to_worker(worker_id, utils.u8(cmd_id) + utils.u64(cid) + body):
                         logging.warning(f"[D] failed to send data to worker {worker_id} for client {cid}")
+                elif cmd_id == protocol.PROTO_SET_MSG_CAP:
+                    if len(body) < 4:
+                        logging.warning(f"[D] Game logic wants to set msg size cap with too short data: {repr(body)}")
+                        continue
+                    nonlocal msg_len_limit
+                    msg_len_limit = int.from_bytes(body[0:4], "big", signed=False)
+                    logging.info(f"[D] Set new message size limit to {msg_len_limit}B")
+                    for __wid in dispatcher_conns.keys():
+                        if not send_to_worker(__wid, utils.u8(cmd_id) + utils.u32(msg_len_limit)):
+                            logging.warning(f"[D] failed to send msg size cap change to worker {__wid}")
 
 
         except (ConnectionResetError, asyncio.CancelledError, EOFError):
