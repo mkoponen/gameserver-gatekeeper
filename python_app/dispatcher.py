@@ -201,8 +201,11 @@ async def dispatcher_loop(dispatcher_conns: dict[int, Connection],
                 cid = result[0]
                 cmd_id = result[1]
                 body = result[2]
-                if cmd_id not in protocol.ALLOWED_LOGIC_MESSAGES and  cid not in cid_to_worker_par:
-                    logging.warning(f"[D] logic -> unknown cid {cid}")
+                if cmd_id not in protocol.ALLOWED_LOGIC_MESSAGES and cid not in cid_to_worker_par:
+                    # Seeing this is normal. It usually means that game logic only just sent a game state state update
+                    # to all, when we knew the client had disconnected but hadn't been able to inform game logic yet.
+                    # Will set later to debug level.
+                    logging.info(f"[D] logic -> unknown cid {cid}")
                     continue
                 if cmd_id == protocol.PROTO_TO_CLIENT:
                     worker_id = cid_to_worker_par[cid]
@@ -379,7 +382,7 @@ async def dispatcher_loop(dispatcher_conns: dict[int, Connection],
             old_cid = int.from_bytes(payload_par[1:9], "big")
             new_cid = int.from_bytes(payload_par[9:17], "big")
 
-            data = utils.u8(utils.to_logic_cmd_id(cmd_id)) + payload_par[1:9] + payload_par[9:17]
+            data = utils.u8(utils.to_logic_cmd_id(cmd_id)) + payload_par[1:9] + utils.u8(8) + payload_par[9:17]
             # Worker has created a new cid, and now we must store it.
             if game_logic_writer is not None:
                 cid_to_worker_par[new_cid] = wid_par

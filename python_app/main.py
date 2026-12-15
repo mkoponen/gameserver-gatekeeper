@@ -59,9 +59,9 @@ def get_reserved_core_ids() -> set[int]:
     return {all_cpus[-1]}  # Example: pinning to the last logical core
 
 def do_worker_restart(wid_par: int, disp_ends_par: dict[int, Connection], work_ends_par: dict[int, Connection],
-                      procs_par: dict[int, multiprocessing.Process],
-                      old_par: multiprocessing.Process | None = None, kill_proc: bool = False,
-                      close_ends: bool = False) -> tuple[Connection[Any, Any], Connection[Any, Any]]:
+                      procs_par: dict[int, multiprocessing.Process], max_msg_par: int,
+                      log_queue_par: multiprocessing.Queue, old_par: multiprocessing.Process | None = None,
+                      kill_proc: bool = False) -> tuple[Connection[Any, Any], Connection[Any, Any]]:
     """Restarts the worker process."""
     disp_ends_par[wid_par].close()
     work_ends_par[wid_par].close()
@@ -80,12 +80,9 @@ def do_worker_restart(wid_par: int, disp_ends_par: dict[int, Connection], work_e
     work_ends_par[wid_par] = _w_end
 
     _new_process = multiprocessing.Process(target=worker.start_worker_process,
-                                           args=(wid, RAW_EXTRANET_ADDR, config.PUBLIC_PORT, _w_end, main_log_queue,
-                                                 max_msg_len))
+                                           args=(wid_par, RAW_EXTRANET_ADDR, config.PUBLIC_PORT, _w_end, log_queue_par,
+                                                 max_msg_par))
     _new_process.start()
-    if close_ends:
-        disp_ends_par[wid_par].close()
-        work_ends_par[wid_par].close()
     procs_par[wid_par] = _new_process
     return _d_end, _w_end
 
@@ -161,13 +158,16 @@ if __name__ == "__main__":
                 wid = msg[1]
                 logging.error(f"[main] worker {wid} died.")
                 old = procs[wid]
-                do_worker_restart(wid, dispatcher_ends, worker_ends, procs, old, False, True)
+                d_end, _ = do_worker_restart(wid, dispatcher_ends, worker_ends, procs, max_msg_len, main_log_queue, old,
+                                             False)
+                d_end.close()
+                worker_ends[wid].close()
 
             elif msg[0] == constants.MAIN_RESTART_WORKER:
                 wid = msg[1]
 
-                d_end, w_end = do_worker_restart(wid, dispatcher_ends, worker_ends, procs, None, True,
-                                                 False)
+                d_end, w_end = do_worker_restart(wid, dispatcher_ends, worker_ends, procs, max_msg_len,
+                                                     main_log_queue, None, True)
 
                 ctl_parent.send((constants.MAIN_NEW_CONN, wid, d_end))
                 d_end.close()
@@ -176,13 +176,14 @@ if __name__ == "__main__":
                 # Dispatcher tells us to shut the entire system down, so we exit the loop
                 break
             elif msg[0] == constants.MAIN_SET_MSG_LEN:
+                max_msg_len = msg[1]
 
                 for failed_worker in msg[2]:
-                    d_end, w_end = do_worker_restart(failed_worker, dispatcher_ends, worker_ends, procs)
+                    d_end, w_end = do_worker_restart(failed_worker, dispatcher_ends, worker_ends, procs, max_msg_len,
+                                                     main_log_queue, None, False)
                     ctl_parent.send((constants.MAIN_NEW_CONN, failed_worker, dispatcher_ends[failed_worker]))
                     d_end.close()
                     w_end.close()
-                max_msg_len = msg[1]
 
     except KeyboardInterrupt:
         pass
