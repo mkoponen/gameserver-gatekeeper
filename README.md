@@ -15,23 +15,23 @@ The structure of the architecture is as follows:
 ```mermaid
 flowchart LR
     client([extranet client])
-    subgraph host[game server host]
+    subgraph host["game server host"]
         lk["leankeeper (C)"]
         w["worker ×N (Python)"]
-        d["dispatcher (Python)"]
-        main["main / supervisor"]
+        d["dispatcher (Python)<br/>per-worker queue + writer thread"]
+        main["main / supervisor<br/>holds msg cap"]
         log["logger"]
         hf[("handoff files")]
     end
     logic(["game logic (yours)"])
 
     client -->|tcp_public| lk
-    lk -->|lk_chan · SCM_RIGHTS| w
-    w -->|wk_pipe up| d
-    d -->|wk_pipe down| w
-    d ---|logic_sock| logic
-    main -->|ctl_pipe| d
-    main -.->|spawn + fds| w
+    lk -->|"lk_chan · SCM_RIGHTS"| w
+    w -->|"wk_pipe up"| d
+    d -->|"wk_pipe down"| w
+    d ---|"logic_sock (duplex)"| logic
+    main ---|"ctl_pipe (duplex)"| d
+    main -.->|"spawn + fds + cap"| w
     w -.->|log_queue| log
     d -.->|log_queue| log
     w -.->|handoff_file| hf
