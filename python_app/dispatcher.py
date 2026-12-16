@@ -150,8 +150,8 @@ async def dispatcher_loop(dispatcher_conns: dict[int, Connection],
     async def read_from_logic(reader: asyncio.StreamReader) -> tuple[int, int, bytes] | None:
         try:
             data = await reader.readexactly(13)
-            cid = int.from_bytes(data[:8], "big", signed=False)
-            cmd_id = data[8]
+            cmd_id = data[0]
+            cid = int.from_bytes(data[1:9], "big", signed=False)
             msg_len = int.from_bytes(data[9:13], "big", signed=False)
             # absolute ceiling, independent of what logic wants on this particular message. It must set it properly and
             # therefore assume responsibility for the memory consumption.

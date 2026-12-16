@@ -39,6 +39,10 @@ INITIAL_MSG_LEN_LIMIT = 65535
 MAX_PENDING = 1024
 MSG_LENGTH_MIN_SIZE = 64
 
+WS_IDLE_TIMEOUT   = 90.0   # max silence between frames; a thinking player is legitimately idle
+WS_PING_INTERVAL  = 30.0   # server-initiated ping cadence
+WS_PONG_MIN_GAP   = 1.0    # coalesce pong replies (RFC 6455 permits this)
+
 INTERNAL_TO_PROTO = {
     DISPATCHER_CMD_TOLOGIC:             protocol.PROTO_TO_CLIENT,
     DISPATCHER_CMD_INSTALL_STATE:       protocol.PROTO_INSTALL_STATE,

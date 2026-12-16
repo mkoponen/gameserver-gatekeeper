@@ -137,6 +137,7 @@ class WorkerContext:
         self.msg_len_limit = constants.INITIAL_MSG_LEN_LIMIT
         self.handoff_dir = utils.pick_temp_dir()
         self.disallow_drain_until: float = 0
+        self.next_ping_at: float = monotonic() + constants.WS_PING_INTERVAL
 
     def add_deferred_logic(self, cid: int, data: bytes) -> None:
         b = self.deferred_logic.get(cid)
@@ -246,23 +247,20 @@ async def read_safely_until(reader: asyncio.StreamReader, terminator: bytes, ctx
 
     return None
 
-async def read_safely_exactly(reader: asyncio.StreamReader, num: int) -> bytes | None:
-    if num < 20:
-        timeout = 1.0
-    else:
-        timeout = 5.0
+async def read_safely_exactly(reader: asyncio.StreamReader, num: int,
+                              timeout: float | None = None) -> bytes | None:
+    if timeout is None:
+        timeout = 1.0 if num < 20 else 5.0
     try:
         async with asyncio.timeout(timeout):
-            data = await reader.readexactly(num)
-            return data
+            return await reader.readexactly(num)
     except asyncio.TimeoutError:
-        pass
+        logging.debug(f"readexactly({num}) timed out after {timeout}s")
+        return None
 
-    return None
-
-def build_ws_frame_from_bytes(payload: bytes) -> bytes:
+def build_ws_frame(payload: bytes, opcode: int = 1) -> bytes:
     n = len(payload)
-    header = bytearray([0x81])
+    header = bytearray([0x80 | (opcode & 0x0F)])   # FIN set; server frames are never masked
     if n < 126:
         header.append(n)
     elif n < 65536:
@@ -271,12 +269,16 @@ def build_ws_frame_from_bytes(payload: bytes) -> bytes:
         header.append(127); header.extend(n.to_bytes(8, "big"))
     return bytes(header) + payload
 
+def build_ws_frame_from_bytes(payload: bytes) -> bytes:
+    return build_ws_frame(payload, 1)
+
 async def read_ws_frame(reader: asyncio.StreamReader, ctx: WorkerContext) -> tuple[int, bytes] | None:
     """Return (opcode, payload) or None on clean close."""
 
-    header = await read_safely_exactly(reader, 2)
+    header = await read_safely_exactly(reader, 2, timeout=constants.WS_IDLE_TIMEOUT)
     if header is None:
         return None
+    fin = (header[0] & 0x80) != 0
     opcode = header[0] & 0x0F
     masked = (header[1] & 0x80) != 0
     n = header[1] & 0x7F
@@ -301,6 +303,9 @@ async def read_ws_frame(reader: asyncio.StreamReader, ctx: WorkerContext) -> tup
         if n > ctx.msg_len_limit:
             logging.warning(f"[W{ctx.worker_id}] too many bytes in websocket frame: {n}")
             return None
+    if opcode >= 8 and (not fin or n > 125):
+        logging.warning(f"[W{ctx.worker_id}] malformed control frame: op={opcode} fin={fin} len={n}")
+        return None
     if masked:
         bytes_from_socket = await read_safely_exactly(reader, 4)
         if bytes_from_socket is None:
@@ -441,25 +446,37 @@ async def handle_client(reader: asyncio.StreamReader,
 
             logging.info(f"[W{ctx.worker_id}] conn {status} cid={cid}")
 
+            last_pong = 0.0
             while True:
-                # Now the socket is fully established for this client. We listen to it until it is disconnected
-                # for one reason or the other. In other words, handle_client represents one websocket connection
-                # for one client for its entire lifetime.
                 frame = await read_ws_frame(reader, ctx)
-
                 if frame is None:
                     # Some kind of an error. Quit handling this client.
                     ctx.drop_cid(cid)
                     ctx.conn.send_bytes(utils.u8(constants.DISPATCHER_CMD_CLIENT_DISCONNECT) + utils.u64(cid) +
                                         utils.u32(0))
                     break
-                # Opcodes are defined by the websocket protocol, not us.
                 opcode, body = frame
-                if opcode == 8:
+
+                if opcode == 8:  # close: echo, then tear down
+                    with contextlib.suppress(Exception):
+                        writer.write(build_ws_frame(body[:2], 8))
                     ctx.drop_cid(cid)
-                    ctx.conn.send_bytes(utils.u8(constants.DISPATCHER_CMD_CLIENT_DISCONNECT) + utils.u64(cid) +
-                                        utils.u32(0))
+                    ctx.conn.send_bytes(utils.u8(constants.DISPATCHER_CMD_CLIENT_DISCONNECT) +
+                                        utils.u64(cid) + utils.u32(0))
                     break
+
+                if opcode == 9:  # ping -> pong, payload echoed
+                    now = monotonic()
+                    if now - last_pong >= constants.WS_PONG_MIN_GAP:
+                        last_pong = now
+                        writer.write(build_ws_frame(body, 10))
+                        if not await fail_if_slow(writer, cid, ctx):
+                            return None
+                    continue
+
+                if opcode == 10:  # pong: liveness only, never forwarded
+                    continue
+
                 if opcode not in (1, 2):
                     continue
 
@@ -508,7 +525,7 @@ async def handle_periodic_tasks(ctx: WorkerContext) -> None:
         elapsed = monotonic() - t0
 
         if elapsed <= 0.4:
-            logging.debug(f"[W{ctx.worker_id}] send heartbeat")
+            logging.debug(f"[W{ctx.worker_id}] sent heartbeat")
             ctx.conn.send_bytes(utils.u8(constants.DISPATCHER_CMD_HEARTBEAT))
         else:
             logging.warning(f"[W{ctx.worker_id}] skip heartbeat because system too slow")
@@ -521,6 +538,14 @@ async def handle_periodic_tasks(ctx: WorkerContext) -> None:
                 kept[cid] = b
         ctx.deferred_logic = kept
         ctx._deferred_bytes = sum(b.nbytes for b in kept.values())
+
+        if t0 >= ctx.next_ping_at:
+            ctx.next_ping_at = t0 + constants.WS_PING_INTERVAL
+            ping = build_ws_frame(b"", 9)
+            # copy: fail_if_slow mutates the dict
+            for cid_key, w in list(ctx.client_writers.items()):
+                w.write(ping)
+                await fail_if_slow(w, cid_key, ctx)
 
         await asyncio.sleep(5)
 
